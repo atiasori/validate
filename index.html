@@ -299,8 +299,26 @@
             return Math.round((d2 - d1) / (1000 * 60 * 60 * 24));
         }
 
+        // Dates and times in the user's local time zone (Israel), not UTC
+        function pad2(n) {
+            return String(n).padStart(2, '0');
+        }
+
         function getTodayStr() {
-            return new Date().toISOString().split('T')[0];
+            const d = new Date();
+            return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+        }
+
+        // 'YYYY-MM' of the month n months before the current one (local time, no day-31 overflow)
+        function monthsAgoYM(n) {
+            const now = new Date();
+            const d = new Date(now.getFullYear(), now.getMonth() - n, 1);
+            return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
+        }
+
+        function getLocalTimestamp() {
+            const d = new Date();
+            return `${getTodayStr()}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
         }
 
         // Generate a clean SVG Receipt Placeholder for Demo items (No base64 needed, pure data URI or SVG generator)
@@ -765,7 +783,7 @@
             },
             logActivity(userId, type, label, details = '') {
                 const user = this.data.users.find(u => u.id === userId);
-                const nowIso = new Date().toISOString().slice(0, 19);
+                const nowIso = getLocalTimestamp();
                 this.data.activityLogs.unshift({
                     id: 'act_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
                     userId,
@@ -803,7 +821,6 @@
             isAdmin: false,
             loading: false,
             pendingProfile: null,   // { fullName } while a new account is being created
-            expectAdmin: false,     // true when signing in through the admin login form
             synced: {},             // collection -> Map(id -> JSON) of what Firestore holds
             COLLECTIONS: ['users', 'items', 'subscriptions', 'activityLogs'],
 
@@ -921,7 +938,7 @@
                         this.fetchAll(this.db.collection('users')),
                         this.fetchAll(this.db.collection('items')),
                         this.fetchAll(this.db.collection('subscriptions')),
-                        this.fetchAll(this.db.collection('activityLogs').orderBy('timestamp', 'desc').limit(500))
+                        this.fetchAll(this.db.collection('activityLogs').orderBy('timestamp', 'desc'))
                     ]);
                     data = { users, items, subscriptions, activityLogs, systemSettings };
                 } else {
@@ -966,13 +983,6 @@
                         await this.auth.signOut();
                         return;
                     }
-                    if (this.expectAdmin && !this.isAdmin) {
-                        this.expectAdmin = false;
-                        showToast('לחשבון זה אין הרשאת מנהל מערכת', 'error');
-                        await this.auth.signOut();
-                        return;
-                    }
-                    this.expectAdmin = false;
                     const wasSignedIn = State.currentUserId === me.id;
                     setCurrentUser(me.id, { silent: wasSignedIn });
                 } catch (e) {
@@ -1312,12 +1322,8 @@
         function renderUserAuthScreen() {
             return wrapInMobileShell(`
                 <div class="flex-1 flex flex-col justify-between px-5 py-5 relative fade-in auth-bg-layer">
-                    <!-- Top-Left Subtle Admin Shield Icon (Forced physical top-left of app container) -->
-                    <div class="w-full flex" style="direction: ltr; justify-content: flex-start;">
-                        <button onclick="openAdminLoginModal()" aria-label="כניסת מנהל מערכת" title="ממשק ניהול" class="w-11 h-11 flex items-center justify-center rounded-full text-slate-400/75 hover:text-brand active:scale-95 transition">
-                            <i data-lucide="shield-check" class="w-[21px] h-[21px]"></i>
-                        </button>
-                    </div>
+                    <!-- Top spacer (admins sign in through the regular login and land on the dashboard) -->
+                    <div class="h-11" aria-hidden="true"></div>
 
                     <!-- Center Container (Balanced spacing without scroll) -->
                     <div class="w-full my-auto flex flex-col items-center">
@@ -1379,17 +1385,15 @@
             btn.classList.toggle('opacity-60', busy);
         }
 
-        async function submitCloudLogin(e, formId, asAdmin) {
+        async function submitCloudLogin(e, formId) {
             e.preventDefault();
             const email = document.querySelector(`#${formId} [name="email"]`).value.trim();
             const pass = document.querySelector(`#${formId} [name="password"]`).value;
             setAuthFormBusy(formId, true, 'מתחבר...');
-            Cloud.expectAdmin = Boolean(asAdmin);
             try {
                 await Cloud.auth.signInWithEmailAndPassword(email, pass);
                 closeModal();
             } catch (err) {
-                Cloud.expectAdmin = false;
                 showToast(Cloud.errorMessage(err), 'error');
                 setAuthFormBusy(formId, false);
             }
@@ -1406,9 +1410,9 @@
             }
         }
 
-        function renderCloudLoginForm(formId, asAdmin) {
+        function renderCloudLoginForm(formId) {
             return `
-                <form id="${formId}" onsubmit="submitCloudLogin(event, '${formId}', ${asAdmin})" class="space-y-3">
+                <form id="${formId}" onsubmit="submitCloudLogin(event, '${formId}')" class="space-y-3">
                     <div>
                         <label class="block text-sm font-medium text-slate-700 mb-1">כתובת דואר אלקטרוני</label>
                         <input type="email" name="email" required autocomplete="email" class="${AUTH_INPUT_CLASS}" placeholder="name@example.com" dir="ltr">
@@ -1419,7 +1423,7 @@
                     </div>
                     <button type="button" onclick="sendCloudPasswordReset('${formId}')" class="text-xs font-semibold text-brand hover:underline">שכחתי סיסמה</button>
                     <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-base transition">
-                        ${asAdmin ? 'כניסה ללוח הבקרה' : 'התחבר'}
+                        התחבר
                     </button>
                 </form>
             `;
@@ -1442,85 +1446,6 @@
             }
         }
 
-        function openAdminLoginModal() {
-            if (Cloud.enabled) {
-                openModal(`
-                    <div class="space-y-4">
-                        <div class="flex items-center justify-between">
-                            <div class="flex items-center gap-2">
-                                <div class="w-9 h-9 rounded-xl bg-brand-light text-brand flex items-center justify-center">
-                                    <i data-lucide="shield-check" class="w-5 h-5"></i>
-                                </div>
-                                <h3 class="text-lg font-bold text-slate-900">כניסה לממשק ניהול</h3>
-                            </div>
-                            <button onclick="closeModal()" aria-label="סגירה" class="p-2 rounded-full hover:bg-slate-100 text-slate-500">
-                                <i data-lucide="x" class="w-5 h-5"></i>
-                            </button>
-                        </div>
-                        <p class="text-xs text-slate-500 bg-slate-50 p-3 rounded-xl leading-relaxed">
-                            גישה לממשק הניהול מיועדת למנהלי מערכת מורשים בלבד.
-                        </p>
-                        ${renderCloudLoginForm('admin-login-form', true)}
-                    </div>
-                `);
-                return;
-            }
-            const adminUser = DB.data.users.find(u => u.role === 'admin');
-            openModal(`
-                <div class="space-y-4">
-                    <div class="flex items-center justify-between">
-                        <div class="flex items-center gap-2">
-                            <div class="w-9 h-9 rounded-xl bg-brand-light text-brand flex items-center justify-center">
-                                <i data-lucide="shield-check" class="w-5 h-5"></i>
-                            </div>
-                            <h3 class="text-lg font-bold text-slate-900">כניסה לממשק ניהול</h3>
-                        </div>
-                        <button onclick="closeModal()" class="p-2 rounded-full hover:bg-slate-100 text-slate-500">
-                            <i data-lucide="x" class="w-5 h-5"></i>
-                        </button>
-                    </div>
-                    <p class="text-xs text-slate-500 bg-slate-50 p-3 rounded-xl leading-relaxed">
-                        גישה לממשק ניהול המערכת מיועדת למנהלים מורשים בלבד. באבטיפוס זה האימות מתבצע מקומית לצורכי הדגמה.
-                    </p>
-                    <form onsubmit="submitAdminLoginForm(event)" class="space-y-3">
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-700 mb-1">אימייל מנהל מערכת</label>
-                            <input type="email" id="admin-login-email" required value="${adminUser?.email || 'admin@validate.app'}" class="w-full p-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-brand" dir="ltr">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-700 mb-1">סיסמת ניהול (הדגמה)</label>
-                            <input type="password" id="admin-login-pass" required value="admin123" class="w-full p-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-brand" dir="ltr">
-                        </div>
-                        <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-semibold text-sm transition mt-1">
-                            כניסה ללוח הבקרה
-                        </button>
-                    </form>
-                </div>
-            `);
-        }
-
-        function submitAdminLoginForm(e) {
-            e.preventDefault();
-            const email = document.getElementById('admin-login-email').value.trim().toLowerCase();
-            const adminUser = DB.data.users.find(u => u.role === 'admin' && u.email.toLowerCase() === email);
-            if (!adminUser) {
-                showToast('פרטי ההתחברות אינם תואמים לחשבון מנהל מערכת', 'error');
-                return;
-            }
-            closeModal();
-            setCurrentUser(adminUser.id);
-            showToast('התחברת לממשק הניהול של ValiDate', 'info');
-        }
-
-        function handleAdminQuickLogin() {
-            if (DB.mode !== 'local') return;
-            const adminUser = DB.data.users.find(u => u.role === 'admin');
-            if (adminUser) {
-                setCurrentUser(adminUser.id);
-                showToast('התחברת לממשק הניהול של ValiDate', 'info');
-            }
-        }
-
         function openLoginFormModal() {
             if (Cloud.enabled) {
                 openModal(`
@@ -1531,7 +1456,7 @@
                                 <i data-lucide="x" class="w-5 h-5"></i>
                             </button>
                         </div>
-                        ${renderCloudLoginForm('login-form', false)}
+                        ${renderCloudLoginForm('login-form')}
                         <p class="text-sm text-slate-500 text-center">
                             עדיין אין לכם חשבון?
                             <button type="button" onclick="openRegisterFormModal()" class="text-brand font-semibold hover:underline">הרשמה</button>
@@ -1808,9 +1733,6 @@
                             </div>
                         </div>
                         <div class="flex items-center gap-1.5 shrink-0">
-                            ${DB.mode === 'local' ? `<button onclick="handleAdminQuickLogin()" title="מעבר לממשק ניהול (הדגמה)" aria-label="מעבר לממשק ניהול (הדגמה)" class="w-10 h-10 flex items-center justify-center rounded-full bg-white text-slate-600 hover:text-brand shadow-card border border-white transition">
-                                <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
-                            </button>` : ''}
                             <button onclick="navigateUser('settings')" title="הגדרות ופרופיל" class="w-10 h-10 flex items-center justify-center rounded-full bg-white text-slate-700 hover:text-brand shadow-card border border-white transition">
                                 <i data-lucide="settings" class="w-4 h-4"></i>
                             </button>
@@ -2597,7 +2519,7 @@
                     title: `סיום אחריות: ${itemObj.productName}`,
                     description: `בית עסק: ${itemObj.storeName}\nתזכורת מ-ValiDate`,
                     startDateStr: itemObj.expiryDate,
-                    reminderDays: 30,
+                    reminderDays: Number(user.reminderDefaultDays) || 30,
                     filename: `validate-warranty-${itemObj.id}.ics`
                 });
                 DB.logActivity(user.id, 'calendar_exported', 'משתמש יצר אירוע ליומן', `תזכורת אחריות: ${itemObj.productName}`);
@@ -2734,9 +2656,11 @@
         }
 
         function renderAddSubscriptionScreen() {
+            const me = getCurrentUser();
             const s = State.editingSub || {
                 serviceName: '', amount: '', nextBillingDate: addDays(getTodayStr(), 30),
-                billingCycle: 'monthly', customDays: 30, category: 'streaming', reminderDays: 7, notes: ''
+                billingCycle: 'monthly', customDays: 30, category: 'streaming',
+                reminderDays: Number(me && me.reminderDefaultDays) || 7, notes: ''
             };
             return wrapInMobileShell(`
                 <div class="flex-1 flex flex-col w-full pb-8 fade-in">
@@ -3115,9 +3039,7 @@
             const receiptsCounts = [];
             const subsCounts = [];
             for (let m = 3; m >= 0; m--) {
-                const d = new Date();
-                d.setMonth(d.getMonth() - m);
-                const ym = d.toISOString().slice(0, 7);
+                const ym = monthsAgoYM(m);
                 monthLabels.push(ym);
                 receiptsCounts.push(DB.data.items.filter(i => (i.createdAt || '').startsWith(ym)).length);
                 subsCounts.push(DB.data.subscriptions.filter(s => (s.createdAt || '').startsWith(ym)).length);
@@ -3468,9 +3390,7 @@
             const subCounts = [];
 
             for (let m = 3; m >= 0; m--) {
-                const d = new Date();
-                d.setMonth(d.getMonth() - m);
-                const ym = d.toISOString().slice(0, 7);
+                const ym = monthsAgoYM(m);
                 months.push(ym);
                 itemCounts.push(uItems.filter(i => (i.createdAt || '').startsWith(ym)).length);
                 subCounts.push(uSubs.filter(s => (s.createdAt || '').startsWith(ym)).length);
@@ -3672,9 +3592,7 @@
             const months = [];
             const counts = [];
             for (let m = 3; m >= 0; m--) {
-                const d = new Date();
-                d.setMonth(d.getMonth() - m);
-                const ym = d.toISOString().slice(0, 7);
+                const ym = monthsAgoYM(m);
                 months.push(ym);
                 counts.push(items.filter(i => (i.createdAt || '').startsWith(ym)).length);
             }
@@ -3796,9 +3714,7 @@
             const months = [];
             const counts = [];
             for (let m = 3; m >= 0; m--) {
-                const d = new Date();
-                d.setMonth(d.getMonth() - m);
-                const ym = d.toISOString().slice(0, 7);
+                const ym = monthsAgoYM(m);
                 months.push(ym);
                 counts.push(subs.filter(s => (s.createdAt || '').startsWith(ym)).length);
             }
@@ -3824,22 +3740,28 @@
         // Admin Screen 6: Deep Analytics ("אנליטיקה וסטטיסטיקות")
         function renderAdminAnalyticsScreen() {
             const today = getTodayStr();
-            const regularUsers = DB.data.users.filter(u => u.role === 'user');
+            // Cohort = regular users who signed up inside the selected date range
+            const cutoff = getAdminDateCutoff();
+            const regularUsers = DB.data.users.filter(u => u.role === 'user' && u.createdAt >= cutoff.start && u.createdAt <= cutoff.end);
             const totalU = regularUsers.length;
+            const cohortIds = new Set(regularUsers.map(u => u.id));
+            const cohortItems = DB.data.items.filter(i => cohortIds.has(i.userId));
+            const cohortSubs = DB.data.subscriptions.filter(s => cohortIds.has(s.userId));
 
-            const withReceiptPct = totalU > 0 ? Math.round((new Set(DB.data.items.map(i => i.userId)).size / totalU) * 100) : 0;
-            const withSubPct = totalU > 0 ? Math.round((new Set(DB.data.subscriptions.map(s => s.userId)).size / totalU) * 100) : 0;
-            const activatedFirstItemPct = totalU > 0 ? Math.round((regularUsers.filter(u =>
-                DB.data.items.some(i => i.userId === u.id) || DB.data.subscriptions.some(s => s.userId === u.id)
-            ).length / totalU) * 100) : 0;
+            const withReceiptPct = totalU > 0 ? Math.round((new Set(cohortItems.map(i => i.userId)).size / totalU) * 100) : 0;
+            const withSubPct = totalU > 0 ? Math.round((new Set(cohortSubs.map(s => s.userId)).size / totalU) * 100) : 0;
+            const activatedFirstItemPct = totalU > 0 ? Math.round((new Set([
+                ...cohortItems.map(i => i.userId),
+                ...cohortSubs.map(s => s.userId)
+            ]).size / totalU) * 100) : 0;
 
             const returnedUsersPct = totalU > 0 ? Math.round((regularUsers.filter(u => u.loginCount > 1).length / totalU) * 100) : 0;
             const calUsersPct = totalU > 0 ? Math.round((new Set([
-                ...DB.data.items.filter(i => i.calendarExported).map(i => i.userId),
-                ...DB.data.subscriptions.filter(s => s.calendarExported).map(s => s.userId)
+                ...cohortItems.filter(i => i.calendarExported).map(i => i.userId),
+                ...cohortSubs.filter(s => s.calendarExported).map(s => s.userId)
             ]).size / totalU) * 100) : 0;
 
-            const avgActionsPerUser = totalU > 0 ? (DB.data.activityLogs.filter(l => regularUsers.some(u => u.id === l.userId)).length / totalU).toFixed(1) : '0';
+            const avgActionsPerUser = totalU > 0 ? (DB.data.activityLogs.filter(l => cohortIds.has(l.userId)).length / totalU).toFixed(1) : '0';
 
             // Retention 7d & 30d calculated dynamically from cohort dates
             const cohort7d = regularUsers.filter(u => daysBetween(u.createdAt, today) >= 7);
@@ -3868,7 +3790,7 @@
                     <div class="flex flex-wrap items-center justify-between gap-4">
                         <div>
                             <h1 class="text-2xl font-extrabold text-slate-900">אנליטיקה וסטטיסטיקות</h1>
-                            <p class="text-sm text-slate-500">מדדי שימור, המרה, פאנל הפעלת משתמשים והשוואת פיצ׳רים</p>
+                            <p class="text-sm text-slate-500">מדדי שימור והמרה עבור ${totalU} משתמשים שנרשמו בטווח התאריכים שנבחר</p>
                         </div>
                         ${renderAdminDateFilterBar()}
                     </div>
@@ -3886,11 +3808,11 @@
                     <!-- Charts -->
                     <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
                         <div class="bg-white p-5 rounded-3xl shadow-card border border-slate-100">
-                            <h3 class="text-base font-bold text-slate-900 mb-3">התפלגות שימוש: אחריות מול מנויים</h3>
+                            <h3 class="text-base font-bold text-slate-900 mb-3">התפלגות שימוש: אחריות מול מנויים (בטווח שנבחר)</h3>
                             <div class="h-64"><canvas id="chart-ana-split"></canvas></div>
                         </div>
                         <div class="bg-white p-5 rounded-3xl shadow-card border border-slate-100">
-                            <h3 class="text-base font-bold text-slate-900 mb-3">הרשמות חדשות לפי שבועות</h3>
+                            <h3 class="text-base font-bold text-slate-900 mb-3">הרשמות חדשות לפי שבועות (8 שבועות אחרונים)</h3>
                             <div class="h-64"><canvas id="chart-ana-signups"></canvas></div>
                         </div>
                     </div>
@@ -3904,11 +3826,17 @@
             const c2 = document.getElementById('chart-ana-signups');
             if (!c1 || !c2) return;
 
+            // Items and subscriptions added inside the selected date range
+            const cutoff = getAdminDateCutoff();
+            const inRange = x => (x.createdAt || '') >= cutoff.start && (x.createdAt || '') <= cutoff.end;
+            const rangeItems = DB.data.items.filter(inRange);
+            const rangeSubs = DB.data.subscriptions.filter(inRange);
+
             activeCharts.push(new Chart(c1, {
                 type: 'pie',
                 data: {
                     labels: ['קבלות ואחריות', 'מנויים חוזרים'],
-                    datasets: [{ data: [DB.data.items.length, DB.data.subscriptions.length], backgroundColor: ['#247AD4', '#10B981'], borderWidth: 0 }]
+                    datasets: [{ data: [rangeItems.length, rangeSubs.length], backgroundColor: ['#247AD4', '#10B981'], borderWidth: 0 }]
                 },
                 options: { responsive: true, maintainAspectRatio: false }
             }));
@@ -4034,7 +3962,7 @@
                 <div class="max-w-2xl space-y-6 fade-in">
                     <div>
                         <h1 class="text-2xl font-extrabold text-slate-900">הגדרות מערכת</h1>
-                        <p class="text-sm text-slate-500">ניהול חשבון המנהל, ברירות מחדל ואיפוס נתוני אבטיפוס</p>
+                        <p class="text-sm text-slate-500">ניהול חשבון המנהל, ברירות מחדל וייצוא נתונים</p>
                     </div>
 
                     <!-- Admin Profile -->
@@ -4067,13 +3995,6 @@
                             </select>
                         </div>
 
-                        <div class="flex items-center justify-between pt-3 border-t border-slate-100">
-                            <div>
-                                <div class="text-sm font-semibold text-slate-800">הצג באנר הסבר אבטיפוס בלוח הבקרה</div>
-                                <div class="text-xs text-slate-400">הודעת מידע על שמירת נתונים מקומית</div>
-                            </div>
-                            <input type="checkbox" ${sys.showDemoBanner ? 'checked' : ''} onchange="DB.data.systemSettings.showDemoBanner = this.checked; DB.save(); render();" class="w-5 h-5 accent-brand">
-                        </div>
                     </div>
 
                     <!-- Exports & Reset -->
