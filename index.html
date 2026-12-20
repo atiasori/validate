@@ -9,6 +9,22 @@
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <meta name="apple-mobile-web-app-title" content="ValiDate">
+    <meta name="referrer" content="strict-origin-when-cross-origin">
+    <!-- Content Security Policy: only these origins may supply code, styles, frames or receive data.
+         Inline handlers are still used by the app, so 'unsafe-inline' remains (see security-review/). -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' https://cdn.tailwindcss.com https://unpkg.com https://cdn.jsdelivr.net https://www.gstatic.com https://apis.google.com https://www.google.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https://images.unsplash.com https://*.googleusercontent.com; media-src 'self' blob: mediastream:; connect-src 'self' data: blob: https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://cdn.jsdelivr.net https://tessdata.projectnaptha.com https://unpkg.com https://www.google.com; frame-src https://validate-8f341.firebaseapp.com https://accounts.google.com https://apis.google.com https://appleid.apple.com https://www.google.com; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests">
+    <script>
+        // Refuse to run inside a frame on another site (clickjacking); same-site frames (tests) are fine
+        (function () {
+            if (window.top === window.self) return;
+            var sameSite = false;
+            try { sameSite = window.top.location.origin === window.location.origin; } catch (e) { sameSite = false; }
+            if (!sameSite) {
+                document.documentElement.style.display = 'none';
+                try { window.top.location = window.location.href; } catch (e) { /* blocked: stay hidden */ }
+            }
+        })();
+    </script>
     <title>ValiDate - כל הקבלות. כל האחריות. כל המנויים. במקום אחד.</title>
     
     <!-- Google Fonts: Heebo -->
@@ -17,21 +33,22 @@
     <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
     
     <!-- Tailwind CSS -->
-    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.tailwindcss.com/3.4.17"></script>
     
     <!-- Lucide Icons -->
-    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://unpkg.com/lucide@1.94.0/dist/umd/lucide.min.js" integrity="sha384-79V7K2ABx1XIcmhJL1nqxIhJIS15boHtocvm5iUGC1xZ+f/rBP81SSy2YJm/k6OG" crossorigin="anonymous"></script>
     
     <!-- Chart.js for Admin Analytics -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js" integrity="sha384-15+MaZPOQzB6LgzespevqKOM2SRE6r5627BhWsFOtm0OQQS0adbw35Gsmt3mxPVE" crossorigin="anonymous"></script>
 
     <!-- Tesseract.js for Client-side OCR (Optional/Fallback supported) -->
-    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js" integrity="sha384-GJqSu7vueQ9qN0E9yLPb3Wtpd7OrgK8KmYzC8T1IysG1bcvxvIO4qtYR/D3A991F" crossorigin="anonymous"></script>
 
     <!-- Firebase (Authentication + Cloud Firestore database) -->
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js" integrity="sha384-ZaR6mWzmJtrRibZ1Vm7SoHFr8OXjyAuGAXalGDKqbxFT18oi/z+oZLIRFkpeNor1" crossorigin="anonymous"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js" integrity="sha384-I1LYojsZ5RM1cOda44Z2h42Qa6YfsQ1XkXxREnhp4ueYBR/4d1pG1K+NZM537Vsj" crossorigin="anonymous"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js" integrity="sha384-Ke0FJhH7LyRqDxZ0wt+/OXV38yfQVu7g9VPEEGjYmB4RVOY/ta04uecRhsMwT7V3" crossorigin="anonymous"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-check-compat.js" integrity="sha384-Tsd7RAB2e2isM7pHHNFd4hZbrHBtszy6x4HCQqkLDM7PTHvRAjrMZKBOP2ntQDqc" crossorigin="anonymous"></script>
 
     <script>
         tailwind.config = {
@@ -377,6 +394,136 @@
                 .trim();
         }
 
+        // Limit free text to a length and clean it (used before every save)
+        function cleanField(value, max) {
+            return cleanUserText(value).slice(0, max);
+        }
+
+        /**
+         * Trust boundary for cloud data.
+         * Everything read from Firestore is treated as untrusted: the Firestore rules already reject bad
+         * documents, and this is the second layer in case a document was written before the rules were
+         * tightened or by a modified client. Text loses the characters that could break out of HTML or an
+         * inline handler (< > " ' ` \ and the start of an HTML entity), numbers and dates are coerced to
+         * their types, images must be image data URLs, and documents with an invalid id are dropped.
+         * Only keys the app knows are kept, and only if the source document had them.
+         */
+        const SafeData = {
+            ID_RX: /^[A-Za-z0-9_-]{1,128}$/,
+            DATE_RX: /^\d{4}-\d{2}-\d{2}$/,
+            TS_RX: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/,
+            IMAGE_RX: /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/,
+            SVG_RX: /^data:image\/svg\+xml;utf8,[A-Za-z0-9%._~!*()-]+$/,
+            LOG_TYPES: ['user_registered', 'user_login', 'receipt_added', 'warranty_updated', 'item_deleted',
+                'subscription_added', 'subscription_updated', 'subscription_deleted', 'calendar_exported',
+                'user_suspended', 'user_activated', 'user_deleted'],
+
+            text(v, max) {
+                if (v == null) return '';
+                return String(v)
+                    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u2028\u2029]/g, ' ')
+                    .replace(/[<>]/g, '')
+                    .replace(/"/g, '״')
+                    .replace(/['`]/g, '’')
+                    .replace(/\\/g, '/')
+                    .replace(/&(?=[#A-Za-z])/g, '＆')
+                    .slice(0, max);
+            },
+            num(v, min, max, fallback = 0) {
+                const n = Number(v);
+                return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+            },
+            bool(v) { return v === true; },
+            date(v) { return typeof v === 'string' && this.DATE_RX.test(v) ? v : null; },
+            id(v) { return typeof v === 'string' && this.ID_RX.test(v) ? v : null; },
+            image(v) { return typeof v === 'string' && (this.IMAGE_RX.test(v) || this.SVG_RX.test(v)) ? v : null; },
+            oneOf(v, list, fallback) { return list.includes(v) ? v : fallback; },
+
+            pick(src, spec) {
+                const out = {};
+                Object.keys(spec).forEach(k => {
+                    if (src && Object.prototype.hasOwnProperty.call(src, k)) out[k] = spec[k](src[k]);
+                });
+                return out;
+            },
+
+            user(u) {
+                if (!u || !this.id(u.id)) return null;
+                return this.pick(u, {
+                    id: v => v,
+                    fullName: v => this.text(v, 100),
+                    email: v => this.text(v, 254),
+                    role: v => this.oneOf(v, ['user', 'admin'], 'user'),
+                    status: v => this.oneOf(v, ['active', 'suspended', 'deleted'], 'suspended'),
+                    createdAt: v => this.date(v) || getTodayStr(),
+                    lastActiveAt: v => this.date(v) || getTodayStr(),
+                    loginCount: v => this.num(v, 0, 10000000),
+                    calendarPromptHandled: v => this.bool(v),
+                    calendarConnected: v => this.bool(v),
+                    reminderDefaultDays: v => this.num(v, 0, 365, 30),
+                    isDemo: v => this.bool(v)
+                });
+            },
+            item(i) {
+                if (!i || !this.id(i.id) || !this.id(i.userId)) return null;
+                return this.pick(i, {
+                    id: v => v,
+                    userId: v => v,
+                    productName: v => this.text(v, 200),
+                    storeName: v => this.text(v, 200),
+                    category: v => this.text(v, 40),
+                    price: v => this.num(v, 0, 100000000),
+                    purchaseDate: v => this.date(v),
+                    warrantyMonths: v => this.num(v, 0, 1200),
+                    expiryDate: v => this.date(v),
+                    hasWarranty: v => this.bool(v),
+                    notes: v => this.text(v, 2000),
+                    receiptImage: v => this.image(v),
+                    calendarExported: v => this.bool(v),
+                    createdAt: v => this.date(v) || getTodayStr()
+                });
+            },
+            subscription(s) {
+                if (!s || !this.id(s.id) || !this.id(s.userId)) return null;
+                return this.pick(s, {
+                    id: v => v,
+                    userId: v => v,
+                    serviceName: v => this.text(v, 200),
+                    amount: v => this.num(v, 0, 10000000),
+                    billingCycle: v => this.oneOf(v, ['weekly', 'monthly', 'yearly', 'custom'], 'monthly'),
+                    customDays: v => this.num(v, 1, 3660, 30),
+                    nextBillingDate: v => this.date(v),
+                    category: v => this.text(v, 40),
+                    reminderDays: v => this.num(v, 0, 365, 7),
+                    notes: v => this.text(v, 2000),
+                    calendarExported: v => this.bool(v),
+                    createdAt: v => this.date(v) || getTodayStr()
+                });
+            },
+            log(l) {
+                if (!l || !this.id(l.id) || !this.id(l.userId)) return null;
+                return this.pick(l, {
+                    id: v => v,
+                    userId: v => v,
+                    userName: v => this.text(v, 100),
+                    type: v => this.oneOf(v, this.LOG_TYPES, 'user_login'),
+                    label: v => this.text(v, 200),
+                    details: v => this.text(v, 500),
+                    timestamp: v => (typeof v === 'string' && this.TS_RX.test(v) ? v : '')
+                });
+            },
+            settings(s) {
+                return this.pick(s || {}, {
+                    defaultReminderDays: v => this.num(v, 0, 365, 30),
+                    compactTables: v => this.bool(v),
+                    showDemoBanner: v => this.bool(v)
+                });
+            },
+            list(arr, fn) {
+                return (arr || []).map(x => fn.call(this, x)).filter(Boolean);
+            }
+        };
+
         // 'YYYY-MM' of the month n months before the current one (local time, no day-31 overflow)
         function monthsAgoYM(n) {
             const now = new Date();
@@ -391,6 +538,8 @@
 
         // Generate a clean SVG Receipt Placeholder for Demo items (No base64 needed, pure data URI or SVG generator)
         function generateMockReceiptSVG(store, product, price, date) {
+            store = escapeHtml(store); product = escapeHtml(product); price = escapeHtml(price);
+            date = SafeData.date(date) || '';
             const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="520" viewBox="0 0 400 520">
                 <rect width="400" height="520" fill="#F8FAFC"/>
                 <rect x="30" y="20" width="340" height="480" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>
@@ -409,7 +558,7 @@
                 <rect x="110" y="425" width="180" height="36" rx="4" fill="#F1F5F9"/>
                 <text x="200" y="448" font-family="monospace" font-size="13" fill="#64748B" text-anchor="middle">||| || |||| | ||| |||| ||</text>
             </svg>`;
-            return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+            return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg).replace(/'/g, '%27');
         }
 
         // Seed Initial Realistic Demo Data (32 users, products, subscriptions, 90 days activity logs)
@@ -801,6 +950,11 @@
             measurementId: "G-1GM14JQQP6"
         };
 
+        // Firebase App Check (blocks scripts and bots that are not this app from using the database).
+        // To turn on: Firebase console → App Check → register the web app with reCAPTCHA v3,
+        // paste the *site key* here (it is public), deploy, watch the metrics, then click "Enforce".
+        const APP_CHECK_SITE_KEY = '';
+
         // Database Manager Singleton
         // mode 'local' = demo data in this browser's localStorage ("try without signup")
         // mode 'cloud' = signed-in Firebase user; every save() syncs changed documents to Firestore
@@ -855,10 +1009,10 @@
                 this.data.activityLogs.unshift({
                     id: 'act_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
                     userId,
-                    userName: user ? user.fullName : 'משתמש לא ידוע',
+                    userName: cleanField(user ? user.fullName : 'משתמש לא ידוע', 100),
                     type,
-                    label,
-                    details,
+                    label: cleanField(label, 200),
+                    details: cleanField(details, 500),
                     timestamp: nowIso
                 });
                 if (user) {
@@ -889,6 +1043,7 @@
             isAdmin: false,
             loading: false,
             pendingProfile: null,   // { fullName } while a new account is being created
+            deleting: false,        // true while the signed-in user's account is being deleted
             synced: {},             // collection -> Map(id -> JSON) of what Firestore holds
             COLLECTIONS: ['users', 'items', 'subscriptions', 'activityLogs'],
 
@@ -896,6 +1051,9 @@
                 if (!FIREBASE_CONFIG.apiKey || typeof firebase === 'undefined') return;
                 try {
                     firebase.initializeApp(FIREBASE_CONFIG);
+                    if (APP_CHECK_SITE_KEY && firebase.appCheck) {
+                        firebase.appCheck().activate(new firebase.appCheck.ReCaptchaV3Provider(APP_CHECK_SITE_KEY), true);
+                    }
                     this.auth = firebase.auth();
                     this.db = firebase.firestore();
                     this.enabled = true;
@@ -919,7 +1077,7 @@
 
             // Write every document that changed since the last snapshot, delete removed ones
             push() {
-                if (!this.enabled || DB.mode !== 'cloud') return;
+                if (!this.enabled || DB.mode !== 'cloud' || this.deleting) return;
                 const ops = [];
                 this.COLLECTIONS.forEach(c => {
                     const before = this.synced[c] || new Map();
@@ -971,14 +1129,14 @@
                 ]);
                 this.isAdmin = Boolean(adminSnap && adminSnap.exists);
 
-                let profile = profileSnap.exists ? profileSnap.data() : null;
+                let profile = profileSnap.exists ? SafeData.user(profileSnap.data()) : null;
                 let isNew = false;
                 if (!profile) {
                     isNew = true;
                     const pending = this.pendingProfile || {};
                     profile = {
                         id: uid,
-                        fullName: pending.fullName || fbUser.displayName || (fbUser.email || '').split('@')[0],
+                        fullName: cleanField(pending.fullName || fbUser.displayName || (fbUser.email || '').split('@')[0], 100) || 'משתמש',
                         email: (fbUser.email || '').toLowerCase(),
                         role: 'user',
                         status: 'active',
@@ -996,7 +1154,7 @@
 
                 const systemSettings = Object.assign(
                     { defaultReminderDays: 30, compactTables: false, showDemoBanner: false },
-                    systemSnap && systemSnap.exists ? systemSnap.data() : {}
+                    systemSnap && systemSnap.exists ? SafeData.settings(systemSnap.data()) : {}
                 );
                 if (isNew) profile.reminderDefaultDays = systemSettings.defaultReminderDays || 30;
 
@@ -1008,15 +1166,29 @@
                         this.fetchAll(this.db.collection('subscriptions')),
                         this.fetchAll(this.db.collection('activityLogs').orderBy('timestamp', 'desc'))
                     ]);
-                    data = { users, items, subscriptions, activityLogs, systemSettings };
+                    data = {
+                        // Accounts an admin deleted stay only as an empty "deleted" marker; they are not shown
+                        users: SafeData.list(users, SafeData.user).filter(u => u.status !== 'deleted'),
+                        items: SafeData.list(items, SafeData.item),
+                        subscriptions: SafeData.list(subscriptions, SafeData.subscription),
+                        activityLogs: SafeData.list(activityLogs, SafeData.log),
+                        systemSettings
+                    };
                 } else {
                     const [items, subscriptions] = await Promise.all([
                         this.fetchAll(this.db.collection('items').where('userId', '==', uid)),
                         this.fetchAll(this.db.collection('subscriptions').where('userId', '==', uid))
                     ]);
-                    data = { users: [profile], items, subscriptions, activityLogs: [], systemSettings };
+                    data = {
+                        users: [profile],
+                        items: SafeData.list(items, SafeData.item).filter(i => i.userId === uid),
+                        subscriptions: SafeData.list(subscriptions, SafeData.subscription).filter(s => s.userId === uid),
+                        activityLogs: [],
+                        systemSettings
+                    };
                 }
                 if (!data.users.some(u => u.id === uid)) data.users.push(profile);
+                if (profile.status !== 'active') return profile;
                 DB.useCloud(data);
 
                 const me = data.users.find(u => u.id === uid);
@@ -1046,8 +1218,8 @@
                 try {
                     const me = await this.loadFor(fbUser);
                     this.loading = false;
-                    if (me.status === 'suspended') {
-                        showToast('חשבון זה הושעה. פנה למנהל המערכת.', 'error');
+                    if (me.status !== 'active') {
+                        showToast(me.status === 'deleted' ? 'החשבון הזה נמחק.' : 'חשבון זה הושעה. פנה למנהל המערכת.', 'error');
                         await this.auth.signOut();
                         return;
                     }
@@ -1070,7 +1242,11 @@
                     'auth/invalid-credential': 'מייל או סיסמה שגויים',
                     'auth/invalid-login-credentials': 'מייל או סיסמה שגויים',
                     'auth/email-already-in-use': 'כתובת המייל כבר רשומה במערכת',
-                    'auth/weak-password': 'הסיסמה חלשה מדי – לפחות 6 תווים',
+                    'auth/weak-password': 'הסיסמה חלשה מדי – לפחות 8 תווים, כולל אות ומספר',
+                    'auth/password-does-not-meet-requirements': 'הסיסמה לא עומדת בדרישות האבטחה – לפחות 8 תווים, כולל אות ומספר',
+                    'auth/requires-recent-login': 'מטעמי אבטחה יש להתחבר מחדש ואז לנסות שוב',
+                    'auth/user-mismatch': 'יש לאמת עם אותו חשבון שאיתו התחברת',
+                    'auth/missing-password': 'יש להזין את הסיסמה',
                     'auth/too-many-requests': 'יותר מדי ניסיונות. נסה שוב בעוד כמה דקות.',
                     'auth/network-request-failed': 'אין חיבור לאינטרנט',
                     'auth/operation-not-allowed': 'שיטת ההתחברות הזו עדיין לא הופעלה ב-Firebase',
@@ -1136,7 +1312,11 @@
         if (Cloud.enabled) Cloud.loading = true;
         if (State.currentUserId) {
             const u = DB.data.users.find(x => x.id === State.currentUserId);
-            if (u && u.status === 'active') {
+            if (u && u.role === 'admin') {
+                // Demo admin accounts never open the admin screens
+                State.currentUserId = null;
+                sessionStorage.removeItem('validate_session_uid');
+            } else if (u && u.status === 'active') {
                 State.userScreen = 'archive';
             } else if (Cloud.enabled) {
                 // Not a local demo account: wait for Firebase to confirm the cloud session
@@ -1146,12 +1326,22 @@
             }
         }
 
+        // Admin screens open only for a signed-in cloud account that has an admins/{uid} document.
+        // (The Firestore rules enforce the same thing on every read and write.)
+        function isAdminSession(user) {
+            return Boolean(user && user.role === 'admin' && DB.mode === 'cloud' && Cloud.isAdmin);
+        }
+
         function getCurrentUser() {
             if (!State.currentUserId) return null;
             return DB.data.users.find(u => u.id === State.currentUserId) || null;
         }
 
         function setCurrentUser(userId, opts = {}) {
+            if (userId && DB.mode === 'local') {
+                const target = DB.data.users.find(u => u.id === userId);
+                if (target && target.role === 'admin') userId = null;
+            }
             if (!userId && DB.mode === 'cloud') {
                 // Signing out of a cloud account: go back to local demo data
                 if (Cloud.auth) Cloud.auth.signOut().catch(() => {});
@@ -1165,9 +1355,9 @@
                     if (!opts.silent) {
                         user.loginCount = (user.loginCount || 0) + 1;
                         user.lastActiveAt = getTodayStr();
-                        DB.logActivity(user.id, 'user_login', 'משתמש התחבר לאפליקציה', user.role === 'admin' ? 'כניסה לממשק ניהול' : 'כניסה לארכיון');
+                        DB.logActivity(user.id, 'user_login', 'משתמש התחבר לאפליקציה', isAdminSession(user) ? 'כניסה לממשק ניהול' : 'כניסה לארכיון');
                     }
-                    if (user.role === 'admin') {
+                    if (isAdminSession(user)) {
                         State.adminScreen = 'overview';
                     } else {
                         State.userScreen = 'archive';
@@ -1238,6 +1428,12 @@
 
         // Generate valid .ICS file for Apple Calendar / Google Calendar / Outlook
         function downloadICSFile({ title, description, startDateStr, reminderDays = 30, recurrence = null, filename = 'validate-event.ics' }) {
+            // RFC 5545 text escaping, so names cannot add lines or properties to the calendar file
+            const icsText = v => String(v == null ? '' : v)
+                .replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+            if (!SafeData.date(startDateStr)) return;
+            reminderDays = SafeData.num(reminderDays, 0, 365, 30);
+            filename = String(filename).replace(/[^A-Za-z0-9._-]/g, '_');
             const cleanDate = startDateStr.replace(/-/g, '');
             const nowStamp = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
             const uid = `validate-${Date.now()}@validate.app`;
@@ -1258,12 +1454,12 @@
                 `DTSTAMP:${nowStamp}`,
                 `DTSTART;VALUE=DATE:${cleanDate}`,
                 `DTEND;VALUE=DATE:${cleanDate}`,
-                `SUMMARY:${title}`,
-                `DESCRIPTION:${description.replace(/\n/g, '\\n')}`,
+                `SUMMARY:${icsText(title)}`,
+                `DESCRIPTION:${icsText(description)}`,
                 rrule.trim(),
                 'BEGIN:VALARM',
                 'ACTION:DISPLAY',
-                `DESCRIPTION:תזכורת ValiDate: ${title}`,
+                `DESCRIPTION:${icsText('תזכורת ValiDate: ' + title)}`,
                 `TRIGGER:-P${reminderDays}D`,
                 'END:VALARM',
                 'END:VEVENT',
@@ -1285,7 +1481,10 @@
         function exportToCSV(filename, headers, rows) {
             const escapeCSV = (val) => {
                 if (val === null || val === undefined) return '""';
-                const str = String(val).replace(/"/g, '""');
+                let str = String(val);
+                // A cell that starts with = + - @ (or a tab/CR) would run as a formula in Excel/Sheets
+                if (typeof val === 'string' && /^[=+\-@\t\r]/.test(str)) str = "'" + str;
+                str = str.replace(/"/g, '""');
                 return `"${str}"`;
             };
             const csvLines = [
@@ -1525,7 +1724,8 @@
                         for (let i = 0; i < 40; i++) {
                             const me = DB.mode === 'cloud' && DB.data.users.find(u => u.id === result.user.uid);
                             if (me) {
-                                if (me.fullName !== fullName) { me.fullName = fullName; DB.save(); render(); }
+                                const clean = cleanField(fullName, 100);
+                                if (clean && me.fullName !== clean) { me.fullName = clean; DB.save(); render(); }
                                 break;
                             }
                             await new Promise(r => setTimeout(r, 200));
@@ -1688,7 +1888,7 @@
                         <form id="register-form" onsubmit="submitCloudRegister(event)" class="space-y-3">
                             <div>
                                 <label class="block text-sm font-medium text-slate-700 mb-1">שם מלא *</label>
-                                <input type="text" name="fullName" required autocomplete="name" class="${AUTH_INPUT_CLASS}" placeholder="לדוגמה: רועי ישראלי">
+                                <input type="text" name="fullName" required maxlength="80" autocomplete="name" class="${AUTH_INPUT_CLASS}" placeholder="לדוגמה: רועי ישראלי">
                             </div>
                             <div>
                                 <label class="block text-sm font-medium text-slate-700 mb-1">כתובת דואר אלקטרוני *</label>
@@ -1696,8 +1896,8 @@
                             </div>
                             <div>
                                 <label class="block text-sm font-medium text-slate-700 mb-1">סיסמה *</label>
-                                <input type="password" name="password" required minlength="6" autocomplete="new-password" class="${AUTH_INPUT_CLASS}" dir="ltr">
-                                <p class="text-xs text-slate-500 mt-1">לפחות 6 תווים</p>
+                                <input type="password" name="password" required minlength="8" maxlength="128" autocomplete="new-password" class="${AUTH_INPUT_CLASS}" dir="ltr">
+                                <p class="text-xs text-slate-500 mt-1">לפחות 8 תווים, כולל אות ומספר</p>
                             </div>
                             <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-base transition">
                                 צור חשבון והמשך
@@ -1743,19 +1943,34 @@
             `);
         }
 
+        // Password rules for new accounts (Firebase's own minimum is only 6 characters)
+        function checkPasswordStrength(pass, email) {
+            if (!pass || pass.length < 8) return 'הסיסמה צריכה לכלול לפחות 8 תווים';
+            if (pass.length > 128) return 'הסיסמה ארוכה מדי';
+            if (!/[A-Za-z\u0590-\u05FF]/.test(pass) || !/\d/.test(pass)) return 'הסיסמה צריכה לכלול גם אות וגם מספר';
+            const local = String(email || '').split('@')[0].toLowerCase();
+            if (local.length >= 4 && pass.toLowerCase().includes(local)) return 'הסיסמה לא יכולה לכלול את כתובת המייל';
+            if (/^(.)\1+$/.test(pass) || /^(12345678|password|qwerty)/i.test(pass)) return 'הסיסמה פשוטה מדי – בחר סיסמה אחרת';
+            return null;
+        }
+
         async function submitCloudRegister(e) {
             e.preventDefault();
             const form = document.getElementById('register-form');
-            const fullName = form.fullName.value.trim();
+            const fullName = cleanField(form.fullName.value, 80);
             const email = form.email.value.trim();
             const pass = form.password.value;
+            const passwordProblem = checkPasswordStrength(pass, email);
+            if (!fullName) { showToast('יש להזין שם מלא', 'warning'); return; }
+            if (passwordProblem) { showToast(passwordProblem, 'warning'); return; }
             setAuthFormBusy('register-form', true, 'יוצר חשבון...');
             Cloud.pendingProfile = { fullName };
             try {
                 const cred = await Cloud.auth.createUserWithEmailAndPassword(email, pass);
                 cred.user.updateProfile({ displayName: fullName }).catch(() => {});
+                cred.user.sendEmailVerification().catch(() => {});
                 closeModal();
-                showToast('החשבון נוצר בהצלחה!');
+                showToast('החשבון נוצר! שלחנו אליך מייל לאימות הכתובת');
             } catch (err) {
                 Cloud.pendingProfile = null;
                 showToast(Cloud.errorMessage(err), 'error');
@@ -2361,7 +2576,16 @@
 
         function handleReceiptFileUpload(event) {
             const file = event.target.files?.[0];
+            event.target.value = '';
             if (!file) return;
+            if (!/^image\//.test(file.type || '')) {
+                showToast('אפשר להעלות רק קובץ תמונה (JPG / PNG / HEIC)', 'warning');
+                return;
+            }
+            if (file.size > 25 * 1024 * 1024) {
+                showToast('הקובץ גדול מדי (עד 25MB)', 'warning');
+                return;
+            }
             const reader = new FileReader();
             reader.onload = () => {
                 stopCameraStream();
@@ -3544,9 +3768,23 @@
                     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
                     let out = canvas.toDataURL('image/jpeg', quality);
                     if (out.length > 700000) out = canvas.toDataURL('image/jpeg', 0.55);
-                    resolve(out);
+                    // The database accepts at most ~900 KB per photo: shrink until it fits
+                    let dim = Math.max(canvas.width, canvas.height);
+                    while (out.length > 850000 && dim > 500) {
+                        dim = Math.round(dim * 0.8);
+                        const s2 = dim / Math.max(canvas.width, canvas.height);
+                        const c2 = document.createElement('canvas');
+                        c2.width = Math.round(canvas.width * s2);
+                        c2.height = Math.round(canvas.height * s2);
+                        const x2 = c2.getContext('2d');
+                        x2.fillStyle = '#FFFFFF';
+                        x2.fillRect(0, 0, c2.width, c2.height);
+                        x2.drawImage(canvas, 0, 0, c2.width, c2.height);
+                        out = c2.toDataURL('image/jpeg', 0.55);
+                    }
+                    resolve(out.length > 850000 ? null : out);
                 };
-                img.onerror = () => resolve(dataUrl);
+                img.onerror = () => resolve(null);
                 img.src = dataUrl;
             });
         }
@@ -3968,11 +4206,11 @@
                         <form onsubmit="saveConfirmedReceipt(event)" class="bg-white rounded-3xl p-4 sm:p-5 shadow-card border border-white space-y-3.5">
                             <div>
                                 ${label('storeName', 'שם בית העסק *')}
-                                <input id="rc-store" type="text" required value="${v(d.storeName)}" data-focus-key="rc-store" oninput="State.draftReceipt.storeName = this.value; markDraftTouched('storeName')" placeholder="לדוגמה: שקם אלקטריק" class="${receiptFieldClass('storeName')}">
+                                <input id="rc-store" type="text" required maxlength="200" value="${v(d.storeName)}" data-focus-key="rc-store" oninput="State.draftReceipt.storeName = this.value; markDraftTouched('storeName')" placeholder="לדוגמה: שקם אלקטריק" class="${receiptFieldClass('storeName')}">
                             </div>
                             <div>
                                 ${label('productName', 'שם המוצר *')}
-                                <input id="rc-product" type="text" required value="${v(d.productName)}" data-focus-key="rc-product" oninput="State.draftReceipt.productName = this.value; markDraftTouched('productName')" placeholder="לדוגמה: מקרר סמסונג" class="${receiptFieldClass('productName')}">
+                                <input id="rc-product" type="text" required maxlength="200" value="${v(d.productName)}" data-focus-key="rc-product" oninput="State.draftReceipt.productName = this.value; markDraftTouched('productName')" placeholder="לדוגמה: מקרר סמסונג" class="${receiptFieldClass('productName')}">
                             </div>
                             <div class="grid grid-cols-2 gap-3">
                                 <div>
@@ -4012,7 +4250,7 @@
 
                             <div>
                                 ${label('notes', 'הערות אישיות')}
-                                <textarea id="rc-notes" rows="2" data-focus-key="rc-notes" oninput="State.draftReceipt.notes = this.value; markDraftTouched('notes')" placeholder="מספר סידורי, יבואן..." class="${receiptFieldClass('notes')}">${v(d.notes || '')}</textarea>
+                                <textarea id="rc-notes" rows="2" maxlength="2000" data-focus-key="rc-notes" oninput="State.draftReceipt.notes = this.value; markDraftTouched('notes')" placeholder="מספר סידורי, יבואן..." class="${receiptFieldClass('notes')}">${v(d.notes || '')}</textarea>
                             </div>
 
                             <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-sm shadow-soft transition mt-2">
@@ -4069,20 +4307,24 @@
             if (!user) return;
             const d = State.draftReceipt;
             const isEdit = Boolean(State.editingItem);
+            if (!cleanField(d.productName, 200) || !cleanField(d.storeName, 200)) {
+                showToast('יש למלא שם בית עסק ושם מוצר', 'warning');
+                return;
+            }
 
             const itemObj = {
                 id: isEdit ? State.editingItem.id : 'itm_' + Date.now(),
                 userId: user.id,
-                productName: cleanUserText(d.productName),
-                storeName: cleanUserText(d.storeName),
-                category: d.category,
-                price: Number(d.price) || 0,
-                purchaseDate: d.purchaseDate,
-                warrantyMonths: d.hasWarranty ? (Number(d.warrantyMonths) || 12) : 0,
-                expiryDate: d.hasWarranty ? d.expiryDate : null,
+                productName: cleanField(d.productName, 200),
+                storeName: cleanField(d.storeName, 200),
+                category: DEFAULT_CATEGORIES.some(c => c.id === d.category) ? d.category : 'other',
+                price: SafeData.num(d.price, 0, 100000000),
+                purchaseDate: SafeData.date(d.purchaseDate) || getTodayStr(),
+                warrantyMonths: d.hasWarranty ? (SafeData.num(d.warrantyMonths, 0, 1200) || 12) : 0,
+                expiryDate: d.hasWarranty ? SafeData.date(d.expiryDate) : null,
                 hasWarranty: Boolean(d.hasWarranty),
-                notes: cleanUserText(d.notes || ''),
-                receiptImage: d.imageData || generateMockReceiptSVG(d.storeName, d.productName, d.price || '0', d.purchaseDate),
+                notes: cleanField(d.notes || '', 2000),
+                receiptImage: SafeData.image(d.imageData) || generateMockReceiptSVG(cleanField(d.storeName, 40), cleanField(d.productName, 60), SafeData.num(d.price, 0, 100000000), d.purchaseDate),
                 calendarExported: Boolean(d.hasWarranty),
                 createdAt: isEdit ? State.editingItem.createdAt : getTodayStr()
             };
@@ -4142,8 +4384,8 @@
 
                     <div class="px-4 space-y-4">
                         <div class="bg-white rounded-3xl p-3 shadow-card border border-white text-center">
-                            <img src="${item.receiptImage}" alt="קבלה" onclick="openImageZoomModal('${item.receiptImage}')" class="w-full max-h-56 object-contain rounded-2xl bg-slate-50 cursor-zoom-in">
-                            <a href="${item.receiptImage}" download="receipt-${item.id}.png" class="inline-flex items-center gap-1.5 text-xs font-bold text-brand mt-2.5">
+                            <img src="${SafeData.image(item.receiptImage) || generateMockReceiptSVG(item.storeName, item.productName, item.price, item.purchaseDate)}" alt="קבלה" onclick="openImageZoomModal(this.src)" class="w-full max-h-56 object-contain rounded-2xl bg-slate-50 cursor-zoom-in">
+                            <a href="${SafeData.image(item.receiptImage) || '#'}" download="receipt-${item.id}.${/^data:image\/svg/.test(item.receiptImage || '') ? 'svg' : 'jpg'}" class="inline-flex items-center gap-1.5 text-xs font-bold text-brand mt-2.5">
                                 <i data-lucide="download" class="w-4 h-4"></i>
                                 הורדת תמונת קבלה
                             </a>
@@ -4181,6 +4423,8 @@
         }
 
         function openImageZoomModal(src) {
+            src = SafeData.image(src);
+            if (!src) return;
             openModal(`<div class="space-y-3"><img src="${src}" class="w-full rounded-2xl"><button onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-slate-100 font-bold text-sm">סגור</button></div>`);
         }
 
@@ -4258,7 +4502,7 @@
                         <form onsubmit="saveSubscriptionForm(event)" class="bg-white rounded-3xl p-5 shadow-card border border-white space-y-3.5">
                             <div>
                                 <label class="block text-xs font-bold text-slate-700 mb-1">שם השירות *</label>
-                                <input id="sub-name" type="text" required value="${s.serviceName}" placeholder="Netflix, Spotify..." class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                <input id="sub-name" type="text" required maxlength="200" value="${s.serviceName}" placeholder="Netflix, Spotify..." class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
                             </div>
                             <div class="grid grid-cols-2 gap-3">
                                 <div>
@@ -4299,7 +4543,7 @@
                             </div>
                             <div>
                                 <label class="block text-xs font-bold text-slate-700 mb-1">הערות</label>
-                                <textarea id="sub-notes" rows="2" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">${s.notes || ''}</textarea>
+                                <textarea id="sub-notes" rows="2" maxlength="2000" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">${s.notes || ''}</textarea>
                             </div>
                             <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-sm shadow-soft mt-2">
                                 שמור וסנכרן ליומן
@@ -4315,18 +4559,22 @@
             const user = getCurrentUser();
             if (!user) return;
             const isEdit = Boolean(State.editingSub);
+            if (!cleanField(document.getElementById('sub-name').value, 200)) {
+                showToast('יש להזין שם שירות', 'warning');
+                return;
+            }
 
             const subObj = {
                 id: isEdit ? State.editingSub.id : 'sub_' + Date.now(),
                 userId: user.id,
-                serviceName: document.getElementById('sub-name').value.trim(),
-                amount: Number(document.getElementById('sub-amount').value) || 0,
-                billingCycle: document.getElementById('sub-cycle').value,
+                serviceName: cleanField(document.getElementById('sub-name').value, 200),
+                amount: SafeData.num(document.getElementById('sub-amount').value, 0, 10000000),
+                billingCycle: SafeData.oneOf(document.getElementById('sub-cycle').value, ['weekly', 'monthly', 'yearly', 'custom'], 'monthly'),
                 customDays: 30,
-                nextBillingDate: document.getElementById('sub-date').value,
-                category: document.getElementById('sub-cat').value,
-                reminderDays: Number(document.getElementById('sub-rem').value) || 7,
-                notes: document.getElementById('sub-notes').value.trim(),
+                nextBillingDate: SafeData.date(document.getElementById('sub-date').value) || getTodayStr(),
+                category: SUB_CATEGORIES.some(c => c.id === document.getElementById('sub-cat').value) ? document.getElementById('sub-cat').value : 'other',
+                reminderDays: SafeData.num(document.getElementById('sub-rem').value, 0, 365, 7) || 7,
+                notes: cleanField(document.getElementById('sub-notes').value, 2000),
                 calendarExported: true,
                 createdAt: isEdit ? State.editingSub.createdAt : getTodayStr()
             };
@@ -4467,17 +4715,168 @@
                             </button>
                             <button onclick="setCurrentUser(null)" class="w-full py-3 rounded-2xl bg-slate-100 text-slate-800 font-bold text-sm">התנתקות</button>
                         </div>
+
+                        ${renderEmailVerificationNotice()}
+
+                        <div class="bg-white rounded-3xl p-4 shadow-card border border-rose-100 space-y-2">
+                            <div class="text-sm font-bold text-slate-900">מחיקת החשבון</div>
+                            <p class="text-xs text-slate-500 leading-relaxed">מוחק לצמיתות את החשבון, כל הקבלות, האחריות והמנויים שלך. אי אפשר לשחזר אחרי המחיקה.</p>
+                            <button onclick="openDeleteAccountModal()" class="w-full py-3 rounded-2xl bg-rose-50 text-rose-700 border border-rose-200 font-bold text-sm">מחיקת החשבון וכל הנתונים</button>
+                        </div>
                     </div>
                 </div>
             `);
         }
 
+        // Email/password accounts that have not confirmed their address yet
+        function renderEmailVerificationNotice() {
+            const fbUser = DB.mode === 'cloud' && Cloud.auth ? Cloud.auth.currentUser : null;
+            if (!fbUser || fbUser.emailVerified) return '';
+            if (!fbUser.providerData.some(p => p.providerId === 'password')) return '';
+            return `
+                <div class="bg-amber-50 rounded-3xl p-4 border border-amber-200 space-y-2">
+                    <div class="text-sm font-bold text-amber-900">כתובת המייל עדיין לא אומתה</div>
+                    <p class="text-xs text-amber-800">שלחנו אליך מייל עם קישור לאימות. האימות מאפשר לשחזר את החשבון אם תשכח את הסיסמה.</p>
+                    <button onclick="resendVerificationEmail()" class="w-full py-2.5 rounded-2xl bg-white text-amber-900 border border-amber-200 font-bold text-xs">שליחת מייל האימות שוב</button>
+                </div>
+            `;
+        }
+
+        async function resendVerificationEmail() {
+            const fbUser = Cloud.auth && Cloud.auth.currentUser;
+            if (!fbUser) return;
+            try {
+                await fbUser.sendEmailVerification();
+                showToast('מייל האימות נשלח שוב', 'info');
+            } catch (err) {
+                showToast(Cloud.errorMessage(err), 'error');
+            }
+        }
+
+        // ---------- Account deletion (required by the App Store and Google Play) ----------
+        function openDeleteAccountModal() {
+            const fbUser = DB.mode === 'cloud' && Cloud.auth ? Cloud.auth.currentUser : null;
+            const needsPassword = Boolean(fbUser && fbUser.providerData.some(p => p.providerId === 'password'));
+            const needsPopup = Boolean(fbUser && !needsPassword);
+            openModal(`
+                <form id="delete-account-form" onsubmit="deleteMyAccount(event)" class="space-y-4 text-center">
+                    <div class="w-14 h-14 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
+                        <i data-lucide="trash-2" class="w-7 h-7"></i>
+                    </div>
+                    <h3 class="text-lg font-bold text-slate-900">למחוק את החשבון לצמיתות?</h3>
+                    <p class="text-sm text-slate-600">כל הקבלות, האחריות, המנויים ופרטי הפרופיל יימחקו ולא יהיה אפשר לשחזר אותם. מומלץ לייצא קודם את המידע.</p>
+                    ${needsPassword ? `
+                        <div class="text-right">
+                            <label class="block text-sm font-medium text-slate-700 mb-1">הסיסמה שלך (לאימות)</label>
+                            <input type="password" id="delete-account-password" required autocomplete="current-password" maxlength="128" class="${AUTH_INPUT_CLASS}" dir="ltr">
+                        </div>` : ''}
+                    ${needsPopup ? '<p class="text-xs text-slate-500">לאימות ייפתח חלון התחברות של החשבון שלך.</p>' : ''}
+                    <div class="text-right">
+                        <label class="block text-sm font-medium text-slate-700 mb-1">להמשך, הקלד: מחק</label>
+                        <input type="text" id="delete-account-confirm" required autocomplete="off" maxlength="10" class="${AUTH_INPUT_CLASS}">
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <button type="button" onclick="closeModal()" class="py-3 rounded-2xl bg-slate-100 font-bold text-sm">ביטול</button>
+                        <button type="submit" id="delete-account-submit" class="py-3 rounded-2xl bg-rose-600 text-white font-bold text-sm">מחק לצמיתות</button>
+                    </div>
+                </form>
+            `);
+        }
+
+        // Ask the signed-in person to prove it is them again before a destructive action
+        async function reauthenticateCurrentUser(fbUser) {
+            const providers = fbUser.providerData.map(p => p.providerId);
+            if (providers.includes('password')) {
+                const field = document.getElementById('delete-account-password');
+                const pass = field ? field.value : '';
+                if (!pass) throw { code: 'auth/missing-password' };
+                const cred = firebase.auth.EmailAuthProvider.credential(fbUser.email, pass);
+                await fbUser.reauthenticateWithCredential(cred);
+                return;
+            }
+            let provider;
+            if (providers.includes('apple.com')) {
+                provider = new firebase.auth.OAuthProvider('apple.com');
+            } else {
+                provider = new firebase.auth.GoogleAuthProvider();
+                provider.setCustomParameters({ prompt: 'select_account' });
+            }
+            await fbUser.reauthenticateWithPopup(provider);
+        }
+
+        async function deleteMyAccount(e) {
+            if (e) e.preventDefault();
+            const confirmField = document.getElementById('delete-account-confirm');
+            if (!confirmField || confirmField.value.trim() !== 'מחק') {
+                showToast('כדי למחוק, הקלד את המילה: מחק', 'warning');
+                return;
+            }
+            const user = getCurrentUser();
+            if (!user) return;
+
+            // Demo mode: nothing is stored in the cloud; clear the demo data on this device
+            if (DB.mode !== 'cloud') {
+                localStorage.removeItem(STORAGE_KEY);
+                DB.init();
+                closeModal();
+                setCurrentUser(null);
+                showToast('נתוני ההדגמה נמחקו מהמכשיר', 'info');
+                return;
+            }
+
+            const fbUser = Cloud.auth && Cloud.auth.currentUser;
+            if (!fbUser) return;
+            const button = document.getElementById('delete-account-submit');
+            if (button) { button.disabled = true; button.textContent = 'מוחק...'; }
+            try {
+                // Popup first, straight from the click, so the browser does not block it
+                await reauthenticateCurrentUser(fbUser);
+                Cloud.deleting = true;
+                const uid = fbUser.uid;
+                const db = Cloud.db;
+                const [items, subs, logs] = await Promise.all([
+                    db.collection('items').where('userId', '==', uid).get(),
+                    db.collection('subscriptions').where('userId', '==', uid).get(),
+                    db.collection('activityLogs').where('userId', '==', uid).get()
+                ]);
+                const ADMIN_ONLY = ['user_suspended', 'user_activated', 'user_deleted'];
+                const refs = [
+                    ...items.docs, ...subs.docs,
+                    ...logs.docs.filter(d => !ADMIN_ONLY.includes(d.data().type))
+                ].map(d => d.ref);
+                for (let i = 0; i < refs.length; i += 400) {
+                    const batch = db.batch();
+                    refs.slice(i, i + 400).forEach(r => batch.delete(r));
+                    await batch.commit();
+                }
+                await db.collection('users').doc(uid).delete();
+                await fbUser.delete();
+                closeModal();
+                DB.useLocal();
+                State.currentUserId = null;
+                sessionStorage.removeItem('validate_session_uid');
+                State.userScreen = 'auth';
+                render();
+                showToast('החשבון וכל הנתונים נמחקו לצמיתות', 'info');
+            } catch (err) {
+                console.error('Account deletion failed', err && err.code);
+                showToast(Cloud.errorMessage(err), 'error');
+                if (button) { button.disabled = false; button.textContent = 'מחק לצמיתות'; }
+            } finally {
+                Cloud.deleting = false;
+            }
+        }
+
         function exportCurrentUserPersonalData() {
             const user = getCurrentUser();
             const uItems = DB.data.items.filter(i => i.userId === user.id);
+            const uSubs = DB.data.subscriptions.filter(s => s.userId === user.id);
             exportToCSV('my-validate-archive.csv',
-                ['מוצר', 'חנות', 'מחיר', 'תאריך רכישה', 'תאריך תפוגה'],
-                uItems.map(i => [i.productName, i.storeName, i.price, formatDateIL(i.purchaseDate), formatDateIL(i.expiryDate)])
+                ['סוג', 'שם', 'חנות / תדירות', 'סכום', 'תאריך רכישה / חיוב הבא', 'תאריך תפוגה', 'הערות'],
+                [
+                    ...uItems.map(i => ['קבלה', i.productName, i.storeName, i.price, formatDateIL(i.purchaseDate), formatDateIL(i.expiryDate), i.notes || '']),
+                    ...uSubs.map(s => ['מנוי', s.serviceName, getCycleLabel(s), s.amount, formatDateIL(s.nextBillingDate), '', s.notes || ''])
+                ]
             );
         }
 
@@ -5055,6 +5454,10 @@
         function toggleSuspendUser(userId, newStatus) {
             const u = DB.data.users.find(x => x.id === userId);
             if (!u) return;
+            if (userId === State.currentUserId || u.role === 'admin') {
+                showToast('אי אפשר להשעות חשבון מנהל', 'warning');
+                return;
+            }
             u.status = newStatus;
             DB.logActivity(userId, newStatus === 'suspended' ? 'user_suspended' : 'user_activated',
                 newStatus === 'suspended' ? 'חשבון משתמש הושעה' : 'חשבון משתמש הוחזר לפעילות',
@@ -5067,6 +5470,10 @@
         function confirmAdminDeleteUser(userId) {
             const u = DB.data.users.find(x => x.id === userId);
             if (!u) return;
+            if (userId === State.currentUserId || u.role === 'admin') {
+                showToast('אי אפשר למחוק חשבון מנהל מכאן', 'warning');
+                return;
+            }
             openModal(`
                 <div class="text-center space-y-4">
                     <div class="w-14 h-14 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
@@ -5084,11 +5491,26 @@
 
         function executeAdminDeleteUser(userId) {
             const u = DB.data.users.find(x => x.id === userId);
-            DB.logActivity(userId, 'user_deleted', 'חשבון משתמש נמחק', u ? `${u.fullName} (${userId})` : userId);
+            if (!u || userId === State.currentUserId || u.role === 'admin') return;
+            if (DB.mode === 'cloud' && Cloud.db) {
+                // Keep an empty "deleted" marker so the account cannot sign back in and recreate a profile.
+                // The sign-in account itself must also be deleted in Firebase console → Authentication.
+                Cloud.db.collection('users').doc(userId).set({
+                    id: userId, fullName: '', email: '', role: 'user', status: 'deleted', createdAt: getTodayStr()
+                }).catch(err => {
+                    console.error('Marking user deleted failed', err);
+                    showToast('שגיאה בסימון החשבון כמחוק', 'error');
+                });
+                // Stop tracking the profile so the sync below does not delete the marker
+                if (Cloud.synced.users) Cloud.synced.users.delete(userId);
+            }
+            // Remove the person's data and their earlier log entries (they hold their name and email)
             DB.data.users = DB.data.users.filter(x => x.id !== userId);
             DB.data.items = DB.data.items.filter(i => i.userId !== userId);
             DB.data.subscriptions = DB.data.subscriptions.filter(s => s.userId !== userId);
-            DB.save();
+            DB.data.activityLogs = DB.data.activityLogs.filter(l => l.userId !== userId);
+            // Logged after the profile is gone, so the entry keeps no name
+            DB.logActivity(userId, 'user_deleted', 'חשבון משתמש נמחק', `מזהה ${userId}`);
             closeModal();
             showToast('חשבון המשתמש נמחק לצמיתות', 'info');
             State.adminScreen = 'users';
@@ -5697,7 +6119,7 @@
                 `);
             } else if (!user) {
                 root.innerHTML = renderUserAuthScreen();
-            } else if (user.role === 'admin') {
+            } else if (isAdminSession(user)) {
                 root.innerHTML = renderAdminLayout();
             } else {
                 // Regular User Screens

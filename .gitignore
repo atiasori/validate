@@ -1,0 +1,19 @@
+# Secrets and local configuration – never commit
+.env
+.env.*
+*.pem
+*.p12
+*.key
+serviceAccount*.json
+*service-account*.json
+firebase-debug.log
+firestore-debug.log
+
+# Tooling
+node_modules/
+tests/security/rules/node_modules/
+.DS_Store
+
+# Temporary test helpers
+*-tmp.js
+.*-tmp.js

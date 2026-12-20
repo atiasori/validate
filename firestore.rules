@@ -4,13 +4,18 @@ rules_version = '2';
 // Paste into: Firebase console → Firestore Database → Rules → Publish
 //
 // Who can do what:
-//   - Each signed-in user reads and writes only their own profile, receipts and subscriptions.
-//   - A user cannot make themself admin or un-suspend themself (role/status are locked).
+//   - Each signed-in, active user reads and writes only their own profile, receipts and subscriptions.
+//   - A suspended account loses access to its data immediately (checked on every request).
+//   - A user cannot make themself admin, un-suspend themself, or change their email/creation date.
 //   - Admins are accounts that have a document at admins/{uid}; create it by hand in the console.
 //     Admins can read and manage everything.
+//   - Every document is checked for allowed fields, types and sizes, and free text may not contain < or >.
+//   - Anything not listed here is denied.
 
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // ---------- Identity ----------
 
     function signedIn() {
       return request.auth != null;
@@ -24,6 +29,13 @@ service cloud.firestore {
       return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
+    // The caller has a profile and it is not suspended or deleted
+    function isActiveUser() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
     function ownsExisting() {
       return signedIn() && resource.data.userId == request.auth.uid;
     }
@@ -31,6 +43,116 @@ service cloud.firestore {
     function ownsIncoming() {
       return signedIn() && request.resource.data.userId == request.auth.uid;
     }
+
+    // ---------- Field checks ----------
+
+    function isId(v) {
+      return v is string && v.matches('^[A-Za-z0-9_-]{1,128}$');
+    }
+
+    // Free text: limited length, no HTML brackets
+    function isText(v, max) {
+      return v is string && v.size() <= max && !v.matches('(?s).*[<>].*');
+    }
+
+    function isDate(v) {
+      return v is string && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isDateOrNull(v) {
+      return v == null || isDate(v);
+    }
+
+    function isTimestamp(v) {
+      return v is string && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$');
+    }
+
+    function isNum(v, min, max) {
+      return (v is int || v is float) && v >= min && v <= max;
+    }
+
+    // Receipt photo: a JPEG/PNG/WebP data URL, or the generated SVG placeholder (percent-encoded, no quotes)
+    function isReceiptImage(v) {
+      return v == null
+        || (v is string && v.size() <= 900000
+            && (v.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+                || v.matches('^data:image/svg\\+xml;utf8,[A-Za-z0-9%._~!*()-]+$')));
+    }
+
+    function validItem(d, docId) {
+      return d.keys().hasOnly(['id', 'userId', 'productName', 'storeName', 'category', 'price',
+                               'purchaseDate', 'warrantyMonths', 'expiryDate', 'hasWarranty', 'notes',
+                               'receiptImage', 'calendarExported', 'createdAt'])
+        && d.keys().hasAll(['id', 'userId', 'productName', 'storeName', 'createdAt'])
+        && d.id == docId && isId(d.id) && isId(d.userId)
+        && isText(d.productName, 200) && isText(d.storeName, 200)
+        && (!('category' in d) || isText(d.category, 40))
+        && (!('price' in d) || isNum(d.price, 0, 100000000))
+        && (!('purchaseDate' in d) || isDateOrNull(d.purchaseDate))
+        && (!('warrantyMonths' in d) || isNum(d.warrantyMonths, 0, 1200))
+        && (!('expiryDate' in d) || isDateOrNull(d.expiryDate))
+        && (!('hasWarranty' in d) || d.hasWarranty is bool)
+        && (!('notes' in d) || isText(d.notes, 2000))
+        && (!('receiptImage' in d) || isReceiptImage(d.receiptImage))
+        && (!('calendarExported' in d) || d.calendarExported is bool)
+        && isDate(d.createdAt);
+    }
+
+    function validSubscription(d, docId) {
+      return d.keys().hasOnly(['id', 'userId', 'serviceName', 'amount', 'billingCycle', 'customDays',
+                               'nextBillingDate', 'category', 'reminderDays', 'notes', 'calendarExported',
+                               'createdAt'])
+        && d.keys().hasAll(['id', 'userId', 'serviceName', 'createdAt'])
+        && d.id == docId && isId(d.id) && isId(d.userId)
+        && isText(d.serviceName, 200)
+        && (!('amount' in d) || isNum(d.amount, 0, 10000000))
+        && (!('billingCycle' in d) || d.billingCycle in ['weekly', 'monthly', 'yearly', 'custom'])
+        && (!('customDays' in d) || isNum(d.customDays, 1, 3660))
+        && (!('nextBillingDate' in d) || isDateOrNull(d.nextBillingDate))
+        && (!('category' in d) || isText(d.category, 40))
+        && (!('reminderDays' in d) || isNum(d.reminderDays, 0, 365))
+        && (!('notes' in d) || isText(d.notes, 2000))
+        && (!('calendarExported' in d) || d.calendarExported is bool)
+        && isDate(d.createdAt);
+    }
+
+    function validProfile(d, uid) {
+      return d.keys().hasOnly(['id', 'fullName', 'email', 'role', 'status', 'createdAt', 'lastActiveAt',
+                               'loginCount', 'calendarPromptHandled', 'calendarConnected',
+                               'reminderDefaultDays', 'isDemo'])
+        && d.id == uid
+        && isText(d.fullName, 100)
+        && isText(d.email, 254)
+        && d.role in ['user', 'admin']
+        && d.status in ['active', 'suspended', 'deleted']
+        && isDate(d.createdAt)
+        && (!('lastActiveAt' in d) || isDate(d.lastActiveAt))
+        && (!('loginCount' in d) || isNum(d.loginCount, 0, 10000000))
+        && (!('calendarPromptHandled' in d) || d.calendarPromptHandled is bool)
+        && (!('calendarConnected' in d) || d.calendarConnected is bool)
+        && (!('reminderDefaultDays' in d) || isNum(d.reminderDefaultDays, 0, 365))
+        && (!('isDemo' in d) || d.isDemo == false);
+    }
+
+    function validLog(d, docId) {
+      return d.keys().hasOnly(['id', 'userId', 'userName', 'type', 'label', 'details', 'timestamp'])
+        && d.keys().hasAll(['id', 'userId', 'type', 'timestamp'])
+        && d.id == docId && isId(d.id) && isId(d.userId)
+        && d.type in ['user_registered', 'user_login', 'receipt_added', 'warranty_updated', 'item_deleted',
+                      'subscription_added', 'subscription_updated', 'subscription_deleted',
+                      'calendar_exported', 'user_suspended', 'user_activated', 'user_deleted']
+        && (!('userName' in d) || isText(d.userName, 100))
+        && (!('label' in d) || isText(d.label, 200))
+        && (!('details' in d) || isText(d.details, 500))
+        && isTimestamp(d.timestamp);
+    }
+
+    // Log types that only an admin may write (so users cannot fake admin actions)
+    function isAdminLogType(t) {
+      return t in ['user_suspended', 'user_activated', 'user_deleted'];
+    }
+
+    // ---------- Collections ----------
 
     // Admin markers: readable by the account itself, editable only in the console
     match /admins/{uid} {
@@ -40,43 +162,67 @@ service cloud.firestore {
 
     // User profiles (document id = Firebase Auth uid)
     match /users/{uid} {
+      // The owner may read their own profile even when suspended, so the app can tell them
       allow read: if isSelf(uid) || isAdmin();
+
       allow create: if isSelf(uid)
-                    && request.resource.data.id == uid
+                    && validProfile(request.resource.data, uid)
                     && request.resource.data.role == 'user'
-                    && request.resource.data.status == 'active';
-      allow update: if isAdmin()
-                    || (isSelf(uid)
-                        && request.resource.data.id == uid
-                        && request.resource.data.role == resource.data.role
-                        && request.resource.data.status == resource.data.status);
-      allow delete: if isAdmin();
+                    && request.resource.data.status == 'active'
+                    && request.resource.data.email == request.auth.token.get('email', '').lower();
+
+      allow update: if validProfile(request.resource.data, uid)
+                    && (isAdmin()
+                        || (isSelf(uid)
+                            && resource.data.status == 'active'
+                            && request.resource.data.diff(resource.data).affectedKeys()
+                                 .hasOnly(['fullName', 'lastActiveAt', 'loginCount', 'calendarPromptHandled',
+                                           'calendarConnected', 'reminderDefaultDays'])));
+
+      // Users may delete their own account; admins may remove any profile
+      allow delete: if isSelf(uid) || isAdmin();
     }
 
     // Receipts / warranties
     match /items/{itemId} {
-      allow read, delete: if isAdmin() || ownsExisting();
-      allow create: if isAdmin() || ownsIncoming();
-      allow update: if isAdmin() || (ownsExisting() && ownsIncoming());
+      allow read: if isAdmin() || (ownsExisting() && isActiveUser());
+      allow create: if validItem(request.resource.data, itemId)
+                    && (isAdmin() || (ownsIncoming() && isActiveUser()));
+      allow update: if validItem(request.resource.data, itemId)
+                    && request.resource.data.userId == resource.data.userId
+                    && (isAdmin() || (ownsExisting() && isActiveUser()));
+      allow delete: if isAdmin() || (ownsExisting() && isActiveUser());
     }
 
     // Subscriptions
     match /subscriptions/{subId} {
-      allow read, delete: if isAdmin() || ownsExisting();
-      allow create: if isAdmin() || ownsIncoming();
-      allow update: if isAdmin() || (ownsExisting() && ownsIncoming());
+      allow read: if isAdmin() || (ownsExisting() && isActiveUser());
+      allow create: if validSubscription(request.resource.data, subId)
+                    && (isAdmin() || (ownsIncoming() && isActiveUser()));
+      allow update: if validSubscription(request.resource.data, subId)
+                    && request.resource.data.userId == resource.data.userId
+                    && (isAdmin() || (ownsExisting() && isActiveUser()));
+      allow delete: if isAdmin() || (ownsExisting() && isActiveUser());
     }
 
-    // Activity log: users add their own entries, only admins read or change them
+    // Activity log: users add their own entries and may read/delete them (for account deletion);
+    // entries about admin actions are written and removed only by admins.
     match /activityLogs/{logId} {
-      allow create: if isAdmin() || ownsIncoming();
-      allow read, update, delete: if isAdmin();
+      allow create: if validLog(request.resource.data, logId)
+                    && (isAdmin()
+                        || (ownsIncoming() && isActiveUser() && !isAdminLogType(request.resource.data.type)));
+      allow read: if isAdmin() || ownsExisting();
+      allow delete: if isAdmin() || (ownsExisting() && !isAdminLogType(resource.data.type));
+      allow update: if false;
     }
 
     // System settings
     match /config/{docId} {
       allow read: if signedIn();
-      allow write: if isAdmin();
+      allow write: if isAdmin()
+                   && docId == 'system'
+                   && request.resource.data.keys().hasOnly(['defaultReminderDays', 'compactTables', 'showDemoBanner'])
+                   && (!('defaultReminderDays' in request.resource.data) || isNum(request.resource.data.defaultReminderDays, 0, 365));
     }
   }
 }

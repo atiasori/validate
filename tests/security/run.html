@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <title>ValiDate – security regression tests</title>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 16px; }
+        iframe { width: 420px; height: 700px; border: 1px solid #ccc; }
+        .PASS { color: #047857; } .FAIL { color: #be123c; font-weight: bold; }
+        #summary { font-size: 18px; font-weight: bold; margin: 8px 0; }
+    </style>
+</head>
+<body>
+    <h1>ValiDate – בדיקות אבטחה אוטומטיות</h1>
+    <p>רץ רק מול שרת מקומי (127.0.0.1). לא מתחבר לחשבון ולא כותב ל-Firebase.</p>
+    <div id="summary">מריץ...</div>
+    <ol id="list"></ol>
+    <iframe id="app"></iframe>
+    <script src="app-security.test.js"></script>
+    <script>
+        (async () => {
+            const host = location.hostname;
+            if (!['127.0.0.1', 'localhost', '[::1]'].includes(host)) {
+                document.getElementById('summary').textContent = 'הבדיקות רצות רק על שרת מקומי';
+                return;
+            }
+            const frame = document.getElementById('app');
+            const loaded = new Promise(r => frame.addEventListener('load', r, { once: true }));
+            frame.src = '../../index.html?selftest=' + Date.now();   // always the current file, never a cached copy
+            await loaded;
+            const w = frame.contentWindow;
+            for (let i = 0; i < 100 && !(w.render && w.lucide && w.eval('typeof SafeData') !== 'undefined'); i++) await new Promise(r => setTimeout(r, 100));
+            const results = await window.runAppSecurityTests(w);
+            window.__securityResults = results;
+            const pass = results.filter(r => r.status === 'PASS').length;
+            document.getElementById('summary').textContent = `${pass}/${results.length} עברו`;
+            document.getElementById('list').innerHTML = results.map(r =>
+                `<li class="${r.status}">${r.id} – ${r.name}: ${r.status}${r.error ? ' – ' + r.error.replace(/</g, '&lt;') : ''}</li>`
+            ).join('');
+        })();
+    </script>
+</body>
+</html>
