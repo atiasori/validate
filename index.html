@@ -22,6 +22,11 @@
     <!-- Tesseract.js for Client-side OCR (Optional/Fallback supported) -->
     <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 
+    <!-- Firebase (Authentication + Cloud Firestore database) -->
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+
     <script>
         tailwind.config = {
             theme: {
@@ -691,9 +696,39 @@
             };
         }
 
+        /**
+         * ============================================================================
+         * FIREBASE CONFIGURATION
+         * Paste the values from: Firebase console → Project settings → Your apps → Web app.
+         * These identify the project and are safe to publish; the Firestore security rules
+         * (firestore.rules in this repo) are what protect the data.
+         * While apiKey is empty the app runs in local demo mode only.
+         * ============================================================================
+         */
+        const FIREBASE_CONFIG = {
+            apiKey: "",
+            authDomain: "",
+            projectId: "",
+            storageBucket: "",
+            messagingSenderId: "",
+            appId: ""
+        };
+
         // Database Manager Singleton
+        // mode 'local' = demo data in this browser's localStorage ("try without signup")
+        // mode 'cloud' = signed-in Firebase user; every save() syncs changed documents to Firestore
         const DB = {
             data: null,
+            mode: 'local',
+            useLocal() {
+                this.mode = 'local';
+                this.init();
+            },
+            useCloud(data) {
+                this.mode = 'cloud';
+                this.data = data;
+                Cloud.snapshot();
+            },
             init() {
                 const raw = localStorage.getItem(STORAGE_KEY);
                 if (raw) {
@@ -709,6 +744,10 @@
                 }
             },
             save() {
+                if (this.mode === 'cloud') {
+                    Cloud.push();
+                    return;
+                }
                 try {
                     localStorage.setItem(STORAGE_KEY, JSON.stringify(this.data));
                 } catch (e) {
@@ -716,6 +755,10 @@
                 }
             },
             resetToDemo() {
+                if (this.mode === 'cloud') {
+                    showToast('איפוס נתוני הדגמה זמין רק במצב הדגמה מקומי', 'warning');
+                    return;
+                }
                 this.data = createSeedDatabase();
                 this.save();
             },
@@ -739,6 +782,225 @@
         };
 
         DB.init();
+
+        /**
+         * ============================================================================
+         * CLOUD SYNC (Firebase Auth + Firestore)
+         * Firestore layout (same objects as DB.data, document id = object id):
+         *   users/{uid}            profile of each account (id = Firebase Auth uid)
+         *   items/{id}             receipts & warranties, field userId = owner uid
+         *   subscriptions/{id}     subscriptions, field userId = owner uid
+         *   activityLogs/{id}      activity log, field userId
+         *   config/system          system settings (admin only)
+         *   admins/{uid}           marks admin accounts; created by hand in the console
+         * ============================================================================
+         */
+        const Cloud = {
+            enabled: false,
+            auth: null,
+            db: null,
+            isAdmin: false,
+            loading: false,
+            pendingProfile: null,   // { fullName } while a new account is being created
+            expectAdmin: false,     // true when signing in through the admin login form
+            synced: {},             // collection -> Map(id -> JSON) of what Firestore holds
+            COLLECTIONS: ['users', 'items', 'subscriptions', 'activityLogs'],
+
+            init() {
+                if (!FIREBASE_CONFIG.apiKey || typeof firebase === 'undefined') return;
+                try {
+                    firebase.initializeApp(FIREBASE_CONFIG);
+                    this.auth = firebase.auth();
+                    this.db = firebase.firestore();
+                    this.enabled = true;
+                } catch (e) {
+                    console.error('Firebase init failed', e);
+                }
+            },
+
+            clean(obj) {
+                // Firestore rejects undefined values; a JSON round-trip drops them
+                return JSON.parse(JSON.stringify(obj));
+            },
+
+            snapshot() {
+                this.synced = {};
+                this.COLLECTIONS.forEach(c => {
+                    this.synced[c] = new Map((DB.data[c] || []).map(o => [o.id, JSON.stringify(o)]));
+                });
+                this.synced.system = JSON.stringify(DB.data.systemSettings || {});
+            },
+
+            // Write every document that changed since the last snapshot, delete removed ones
+            push() {
+                if (!this.enabled || DB.mode !== 'cloud') return;
+                const ops = [];
+                this.COLLECTIONS.forEach(c => {
+                    const before = this.synced[c] || new Map();
+                    const now = new Map();
+                    (DB.data[c] || []).forEach(o => {
+                        const json = JSON.stringify(o);
+                        now.set(o.id, json);
+                        if (before.get(o.id) !== json) ops.push({ type: 'set', ref: this.db.collection(c).doc(o.id), data: this.clean(o) });
+                    });
+                    before.forEach((_, id) => {
+                        if (!now.has(id)) ops.push({ type: 'delete', ref: this.db.collection(c).doc(id) });
+                    });
+                    this.synced[c] = now;
+                });
+                const sysJson = JSON.stringify(DB.data.systemSettings || {});
+                if (this.isAdmin && sysJson !== this.synced.system) {
+                    ops.push({ type: 'set', ref: this.db.collection('config').doc('system'), data: this.clean(DB.data.systemSettings) });
+                }
+                this.synced.system = sysJson;
+                if (ops.length === 0) return;
+
+                const commits = [];
+                for (let i = 0; i < ops.length; i += 400) {
+                    const batch = this.db.batch();
+                    ops.slice(i, i + 400).forEach(op => op.type === 'set' ? batch.set(op.ref, op.data) : batch.delete(op.ref));
+                    commits.push(batch.commit());
+                }
+                Promise.all(commits).catch(err => {
+                    console.error('Cloud sync failed', err);
+                    showToast(err && err.code === 'permission-denied'
+                        ? 'אין הרשאה לשמור את השינוי בענן'
+                        : 'שגיאה בסנכרון לענן – בדוק את החיבור לאינטרנט', 'error');
+                });
+            },
+
+            async fetchAll(query) {
+                const snap = await query.get();
+                return snap.docs.map(d => d.data());
+            },
+
+            // Load everything the signed-in account may see and switch the app to cloud mode
+            async loadFor(fbUser) {
+                const uid = fbUser.uid;
+                const userRef = this.db.collection('users').doc(uid);
+                const [profileSnap, adminSnap, systemSnap] = await Promise.all([
+                    userRef.get(),
+                    this.db.collection('admins').doc(uid).get().catch(() => null),
+                    this.db.collection('config').doc('system').get().catch(() => null)
+                ]);
+                this.isAdmin = Boolean(adminSnap && adminSnap.exists);
+
+                let profile = profileSnap.exists ? profileSnap.data() : null;
+                let isNew = false;
+                if (!profile) {
+                    isNew = true;
+                    const pending = this.pendingProfile || {};
+                    profile = {
+                        id: uid,
+                        fullName: pending.fullName || fbUser.displayName || (fbUser.email || '').split('@')[0],
+                        email: (fbUser.email || '').toLowerCase(),
+                        role: 'user',
+                        status: 'active',
+                        createdAt: getTodayStr(),
+                        lastActiveAt: getTodayStr(),
+                        loginCount: 0,
+                        calendarPromptHandled: false,
+                        calendarConnected: false,
+                        reminderDefaultDays: 30,
+                        isDemo: false
+                    };
+                    await userRef.set(profile);
+                }
+                this.pendingProfile = null;
+
+                const systemSettings = Object.assign(
+                    { defaultReminderDays: 30, compactTables: false, showDemoBanner: false },
+                    systemSnap && systemSnap.exists ? systemSnap.data() : {}
+                );
+                if (isNew) profile.reminderDefaultDays = systemSettings.defaultReminderDays || 30;
+
+                let data;
+                if (this.isAdmin) {
+                    const [users, items, subscriptions, activityLogs] = await Promise.all([
+                        this.fetchAll(this.db.collection('users')),
+                        this.fetchAll(this.db.collection('items')),
+                        this.fetchAll(this.db.collection('subscriptions')),
+                        this.fetchAll(this.db.collection('activityLogs').orderBy('timestamp', 'desc').limit(500))
+                    ]);
+                    data = { users, items, subscriptions, activityLogs, systemSettings };
+                } else {
+                    const [items, subscriptions] = await Promise.all([
+                        this.fetchAll(this.db.collection('items').where('userId', '==', uid)),
+                        this.fetchAll(this.db.collection('subscriptions').where('userId', '==', uid))
+                    ]);
+                    data = { users: [profile], items, subscriptions, activityLogs: [], systemSettings };
+                }
+                if (!data.users.some(u => u.id === uid)) data.users.push(profile);
+                DB.useCloud(data);
+
+                const me = data.users.find(u => u.id === uid);
+                if (this.isAdmin && me.role !== 'admin') {
+                    me.role = 'admin';
+                    DB.save();
+                }
+                if (isNew) DB.logActivity(uid, 'user_registered', 'משתמש חדש נרשם', `${me.fullName} (${me.email})`);
+                return me;
+            },
+
+            async onAuthChanged(fbUser) {
+                if (!fbUser) {
+                    if (DB.mode === 'cloud') DB.useLocal();
+                    // Drop a remembered id that isn't a local demo account
+                    if (State.currentUserId && !DB.data.users.some(u => u.id === State.currentUserId)) {
+                        State.currentUserId = null;
+                        sessionStorage.removeItem('validate_session_uid');
+                        State.userScreen = 'auth';
+                    }
+                    this.loading = false;
+                    render();
+                    return;
+                }
+                this.loading = true;
+                render();
+                try {
+                    const me = await this.loadFor(fbUser);
+                    this.loading = false;
+                    if (me.status === 'suspended') {
+                        showToast('חשבון זה הושעה. פנה למנהל המערכת.', 'error');
+                        await this.auth.signOut();
+                        return;
+                    }
+                    if (this.expectAdmin && !this.isAdmin) {
+                        this.expectAdmin = false;
+                        showToast('לחשבון זה אין הרשאת מנהל מערכת', 'error');
+                        await this.auth.signOut();
+                        return;
+                    }
+                    this.expectAdmin = false;
+                    const wasSignedIn = State.currentUserId === me.id;
+                    setCurrentUser(me.id, { silent: wasSignedIn });
+                } catch (e) {
+                    console.error('Loading cloud data failed', e);
+                    this.loading = false;
+                    showToast('לא ניתן לטעון את הנתונים מהענן. נסה שוב.', 'error');
+                    await this.auth.signOut();
+                }
+            },
+
+            errorMessage(err) {
+                const map = {
+                    'auth/invalid-email': 'כתובת המייל אינה תקינה',
+                    'auth/user-disabled': 'החשבון הושבת',
+                    'auth/user-not-found': 'מייל או סיסמה שגויים',
+                    'auth/wrong-password': 'מייל או סיסמה שגויים',
+                    'auth/invalid-credential': 'מייל או סיסמה שגויים',
+                    'auth/invalid-login-credentials': 'מייל או סיסמה שגויים',
+                    'auth/email-already-in-use': 'כתובת המייל כבר רשומה במערכת',
+                    'auth/weak-password': 'הסיסמה חלשה מדי – לפחות 6 תווים',
+                    'auth/too-many-requests': 'יותר מדי ניסיונות. נסה שוב בעוד כמה דקות.',
+                    'auth/network-request-failed': 'אין חיבור לאינטרנט',
+                    'auth/operation-not-allowed': 'התחברות במייל וסיסמה לא הופעלה ב-Firebase'
+                };
+                return map[err && err.code] || 'אירעה שגיאה. נסה שוב.';
+            }
+        };
+
+        Cloud.init();
 
         /**
          * ============================================================================
@@ -778,11 +1040,14 @@
             activitySearch: ''
         };
 
-        // Restore session if active
+        // Restore session if active (cloud sessions are restored by Firebase's auth listener)
+        if (Cloud.enabled) Cloud.loading = true;
         if (State.currentUserId) {
             const u = DB.data.users.find(x => x.id === State.currentUserId);
             if (u && u.status === 'active') {
                 State.userScreen = 'archive';
+            } else if (Cloud.enabled) {
+                // Not a local demo account: wait for Firebase to confirm the cloud session
             } else {
                 State.currentUserId = null;
                 sessionStorage.removeItem('validate_session_uid');
@@ -794,15 +1059,22 @@
             return DB.data.users.find(u => u.id === State.currentUserId) || null;
         }
 
-        function setCurrentUser(userId) {
+        function setCurrentUser(userId, opts = {}) {
+            if (!userId && DB.mode === 'cloud') {
+                // Signing out of a cloud account: go back to local demo data
+                if (Cloud.auth) Cloud.auth.signOut().catch(() => {});
+                DB.useLocal();
+            }
             State.currentUserId = userId;
             if (userId) {
                 sessionStorage.setItem('validate_session_uid', userId);
                 const user = getCurrentUser();
                 if (user) {
-                    user.loginCount = (user.loginCount || 0) + 1;
-                    user.lastActiveAt = getTodayStr();
-                    DB.logActivity(user.id, 'user_login', 'משתמש התחבר לאפליקציה', user.role === 'admin' ? 'כניסה לממשק ניהול' : 'כניסה לארכיון');
+                    if (!opts.silent) {
+                        user.loginCount = (user.loginCount || 0) + 1;
+                        user.lastActiveAt = getTodayStr();
+                        DB.logActivity(user.id, 'user_login', 'משתמש התחבר לאפליקציה', user.role === 'admin' ? 'כניסה לממשק ניהול' : 'כניסה לארכיון');
+                    }
                     if (user.role === 'admin') {
                         State.adminScreen = 'overview';
                     } else {
@@ -1094,7 +1366,70 @@
             `);
         }
 
-        function handleQuickLogin() {
+        // Shared look for the real (Firebase) auth forms
+        const AUTH_INPUT_CLASS = 'w-full p-3 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-brand';
+
+        function setAuthFormBusy(formId, busy, label) {
+            const btn = document.querySelector(`#${formId} button[type="submit"]`);
+            if (!btn) return;
+            if (busy) { btn.dataset.label = btn.textContent; btn.textContent = label || 'רגע...'; }
+            else if (btn.dataset.label) btn.textContent = btn.dataset.label;
+            btn.disabled = busy;
+            btn.classList.toggle('opacity-60', busy);
+        }
+
+        async function submitCloudLogin(e, formId, asAdmin) {
+            e.preventDefault();
+            const email = document.querySelector(`#${formId} [name="email"]`).value.trim();
+            const pass = document.querySelector(`#${formId} [name="password"]`).value;
+            setAuthFormBusy(formId, true, 'מתחבר...');
+            Cloud.expectAdmin = Boolean(asAdmin);
+            try {
+                await Cloud.auth.signInWithEmailAndPassword(email, pass);
+                closeModal();
+            } catch (err) {
+                Cloud.expectAdmin = false;
+                showToast(Cloud.errorMessage(err), 'error');
+                setAuthFormBusy(formId, false);
+            }
+        }
+
+        async function sendCloudPasswordReset(formId) {
+            const email = document.querySelector(`#${formId} [name="email"]`).value.trim();
+            if (!email) { showToast('הזן קודם את כתובת המייל שלך', 'warning'); return; }
+            try {
+                await Cloud.auth.sendPasswordResetEmail(email);
+                showToast('נשלח אליך מייל לאיפוס הסיסמה', 'info');
+            } catch (err) {
+                showToast(Cloud.errorMessage(err), 'error');
+            }
+        }
+
+        function renderCloudLoginForm(formId, asAdmin) {
+            return `
+                <form id="${formId}" onsubmit="submitCloudLogin(event, '${formId}', ${asAdmin})" class="space-y-3">
+                    <div>
+                        <label class="block text-sm font-medium text-slate-700 mb-1">כתובת דואר אלקטרוני</label>
+                        <input type="email" name="email" required autocomplete="email" class="${AUTH_INPUT_CLASS}" placeholder="name@example.com" dir="ltr">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-slate-700 mb-1">סיסמה</label>
+                        <input type="password" name="password" required autocomplete="current-password" class="${AUTH_INPUT_CLASS}" dir="ltr">
+                    </div>
+                    <button type="button" onclick="sendCloudPasswordReset('${formId}')" class="text-xs font-semibold text-brand hover:underline">שכחתי סיסמה</button>
+                    <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-base transition">
+                        ${asAdmin ? 'כניסה ללוח הבקרה' : 'התחבר'}
+                    </button>
+                </form>
+            `;
+        }
+
+        async function handleQuickLogin() {
+            // "Try without signup" always uses the local demo data
+            if (DB.mode === 'cloud' || (Cloud.auth && Cloud.auth.currentUser)) {
+                if (Cloud.auth) await Cloud.auth.signOut().catch(() => {});
+                DB.useLocal();
+            }
             const demoUser = DB.data.users.find(u => u.id === 'usr_demo_01');
             if (demoUser) {
                 if (demoUser.status === 'suspended') {
@@ -1107,6 +1442,28 @@
         }
 
         function openAdminLoginModal() {
+            if (Cloud.enabled) {
+                openModal(`
+                    <div class="space-y-4">
+                        <div class="flex items-center justify-between">
+                            <div class="flex items-center gap-2">
+                                <div class="w-9 h-9 rounded-xl bg-brand-light text-brand flex items-center justify-center">
+                                    <i data-lucide="shield-check" class="w-5 h-5"></i>
+                                </div>
+                                <h3 class="text-lg font-bold text-slate-900">כניסה לממשק ניהול</h3>
+                            </div>
+                            <button onclick="closeModal()" aria-label="סגירה" class="p-2 rounded-full hover:bg-slate-100 text-slate-500">
+                                <i data-lucide="x" class="w-5 h-5"></i>
+                            </button>
+                        </div>
+                        <p class="text-xs text-slate-500 bg-slate-50 p-3 rounded-xl leading-relaxed">
+                            גישה לממשק הניהול מיועדת למנהלי מערכת מורשים בלבד.
+                        </p>
+                        ${renderCloudLoginForm('admin-login-form', true)}
+                    </div>
+                `);
+                return;
+            }
             const adminUser = DB.data.users.find(u => u.role === 'admin');
             openModal(`
                 <div class="space-y-4">
@@ -1155,6 +1512,7 @@
         }
 
         function handleAdminQuickLogin() {
+            if (DB.mode !== 'local') return;
             const adminUser = DB.data.users.find(u => u.role === 'admin');
             if (adminUser) {
                 setCurrentUser(adminUser.id);
@@ -1163,6 +1521,24 @@
         }
 
         function openLoginFormModal() {
+            if (Cloud.enabled) {
+                openModal(`
+                    <div class="space-y-4">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-xl font-bold text-slate-900">התחברות לחשבון</h3>
+                            <button onclick="closeModal()" aria-label="סגירה" class="p-2 rounded-full hover:bg-slate-100 text-slate-500">
+                                <i data-lucide="x" class="w-5 h-5"></i>
+                            </button>
+                        </div>
+                        ${renderCloudLoginForm('login-form', false)}
+                        <p class="text-sm text-slate-500 text-center">
+                            עדיין אין לכם חשבון?
+                            <button type="button" onclick="openRegisterFormModal()" class="text-brand font-semibold hover:underline">הרשמה</button>
+                        </p>
+                    </div>
+                `);
+                return;
+            }
             const activeUsers = DB.data.users.filter(u => u.role === 'user');
             openModal(`
                 <div class="space-y-4">
@@ -1216,6 +1592,41 @@
         }
 
         function openRegisterFormModal() {
+            if (Cloud.enabled) {
+                openModal(`
+                    <div class="space-y-4">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-xl font-bold text-slate-900">יצירת חשבון חדש</h3>
+                            <button onclick="closeModal()" aria-label="סגירה" class="p-2 rounded-full hover:bg-slate-100 text-slate-500">
+                                <i data-lucide="x" class="w-5 h-5"></i>
+                            </button>
+                        </div>
+                        <form id="register-form" onsubmit="submitCloudRegister(event)" class="space-y-3">
+                            <div>
+                                <label class="block text-sm font-medium text-slate-700 mb-1">שם מלא *</label>
+                                <input type="text" name="fullName" required autocomplete="name" class="${AUTH_INPUT_CLASS}" placeholder="לדוגמה: רועי ישראלי">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-slate-700 mb-1">כתובת דואר אלקטרוני *</label>
+                                <input type="email" name="email" required autocomplete="email" class="${AUTH_INPUT_CLASS}" placeholder="roi@example.com" dir="ltr">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-slate-700 mb-1">סיסמה *</label>
+                                <input type="password" name="password" required minlength="6" autocomplete="new-password" class="${AUTH_INPUT_CLASS}" dir="ltr">
+                                <p class="text-xs text-slate-500 mt-1">לפחות 6 תווים</p>
+                            </div>
+                            <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-base transition">
+                                צור חשבון והמשך
+                            </button>
+                        </form>
+                        <p class="text-sm text-slate-500 text-center">
+                            כבר יש לכם חשבון?
+                            <button type="button" onclick="openLoginFormModal()" class="text-brand font-semibold hover:underline">התחברות</button>
+                        </p>
+                    </div>
+                `);
+                return;
+            }
             openModal(`
                 <div class="space-y-4">
                     <div class="flex items-center justify-between">
@@ -1246,6 +1657,26 @@
                     </form>
                 </div>
             `);
+        }
+
+        async function submitCloudRegister(e) {
+            e.preventDefault();
+            const form = document.getElementById('register-form');
+            const fullName = form.fullName.value.trim();
+            const email = form.email.value.trim();
+            const pass = form.password.value;
+            setAuthFormBusy('register-form', true, 'יוצר חשבון...');
+            Cloud.pendingProfile = { fullName };
+            try {
+                const cred = await Cloud.auth.createUserWithEmailAndPassword(email, pass);
+                cred.user.updateProfile({ displayName: fullName }).catch(() => {});
+                closeModal();
+                showToast('החשבון נוצר בהצלחה!');
+            } catch (err) {
+                Cloud.pendingProfile = null;
+                showToast(Cloud.errorMessage(err), 'error');
+                setAuthFormBusy('register-form', false);
+            }
         }
 
         function submitRegisterForm(e) {
@@ -1376,9 +1807,9 @@
                             </div>
                         </div>
                         <div class="flex items-center gap-1.5 shrink-0">
-                            <button onclick="handleAdminQuickLogin()" title="מעבר לממשק ניהול (הדגמה)" class="w-10 h-10 flex items-center justify-center rounded-full bg-white text-slate-600 hover:text-brand shadow-card border border-white transition">
+                            ${DB.mode === 'local' ? `<button onclick="handleAdminQuickLogin()" title="מעבר לממשק ניהול (הדגמה)" aria-label="מעבר לממשק ניהול (הדגמה)" class="w-10 h-10 flex items-center justify-center rounded-full bg-white text-slate-600 hover:text-brand shadow-card border border-white transition">
                                 <i data-lucide="layout-dashboard" class="w-4 h-4"></i>
-                            </button>
+                            </button>` : ''}
                             <button onclick="navigateUser('settings')" title="הגדרות ופרופיל" class="w-10 h-10 flex items-center justify-center rounded-full bg-white text-slate-700 hover:text-brand shadow-card border border-white transition">
                                 <i data-lucide="settings" class="w-4 h-4"></i>
                             </button>
@@ -1655,7 +2086,9 @@
 
                         <div class="mt-4 pt-3 border-t border-slate-200/70 flex items-start gap-2 text-[11px] text-slate-500 leading-relaxed px-1">
                             <i data-lucide="lock" class="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5"></i>
-                            <span>הפרטים שלך נשמרים רק על המכשיר שלך, ואפשר לייצא או למחוק אותם בכל רגע מההגדרות</span>
+                            <span>${DB.mode === 'cloud'
+                                ? 'הפרטים שלך נשמרים בחשבון המאובטח שלך בענן וזמינים מכל מכשיר. אפשר לייצא אותם בכל רגע מההגדרות'
+                                : 'במצב הדגמה הפרטים נשמרים רק על המכשיר הזה, ואפשר לייצא או למחוק אותם בכל רגע מההגדרות'}</span>
                         </div>
                     </div>
                 </div>
@@ -1939,7 +2372,30 @@
             return result;
         }
 
+        // Downscale photos to JPEG so a receipt fits in one Firestore document (1MB limit)
+        function compressImageDataUrl(dataUrl, maxDim = 1400, quality = 0.75) {
+            return new Promise(resolve => {
+                const img = new Image();
+                img.onload = () => {
+                    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.round(img.width * scale);
+                    canvas.height = Math.round(img.height * scale);
+                    const ctx = canvas.getContext('2d');
+                    ctx.fillStyle = '#FFFFFF';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    let out = canvas.toDataURL('image/jpeg', quality);
+                    if (out.length > 700000) out = canvas.toDataURL('image/jpeg', 0.55);
+                    resolve(out);
+                };
+                img.onerror = () => resolve(dataUrl);
+                img.src = dataUrl;
+            });
+        }
+
         async function processReceiptImageWithOCR(dataUrl) {
+            dataUrl = await compressImageDataUrl(dataUrl);
             State.draftReceipt = {
                 imageData: dataUrl,
                 storeName: '',
@@ -3627,10 +4083,10 @@
                                 <i data-lucide="download" class="w-4 h-4"></i>
                                 ייצוא דוח סטטיסטי כללי (CSV)
                             </button>
-                            <button onclick="confirmResetDemoData()" class="px-4 py-3 rounded-2xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold flex items-center gap-2">
+                            ${DB.mode === 'local' ? `<button onclick="confirmResetDemoData()" class="px-4 py-3 rounded-2xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold flex items-center gap-2">
                                 <i data-lucide="rotate-ccw" class="w-4 h-4"></i>
                                 איפוס נתוני הדגמה לברירת המחדל
-                            </button>
+                            </button>` : ''}
                         </div>
                     </div>
                 </div>
@@ -3662,7 +4118,15 @@
             const root = document.getElementById('app-root');
             const user = getCurrentUser();
 
-            if (!user) {
+            if (Cloud.loading) {
+                root.innerHTML = wrapInMobileShell(`
+                    <div class="flex-1 flex flex-col items-center justify-center gap-4 fade-in" role="status" aria-live="polite">
+                        ${getBrandLogoSVG('md', true)}
+                        <div class="w-8 h-8 rounded-full border-[3px] border-brand/20 border-t-brand animate-spin"></div>
+                        <p class="text-sm text-slate-500">טוען את הנתונים שלך...</p>
+                    </div>
+                `);
+            } else if (!user) {
                 root.innerHTML = renderUserAuthScreen();
             } else if (user.role === 'admin') {
                 root.innerHTML = renderAdminLayout();
@@ -3684,6 +4148,9 @@
         // Initial Boot
         window.addEventListener('DOMContentLoaded', () => {
             render();
+            if (Cloud.enabled) {
+                Cloud.auth.onAuthStateChanged(fbUser => Cloud.onAuthChanged(fbUser));
+            }
         });
     </script>
 </body>

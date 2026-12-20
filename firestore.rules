@@ -1,0 +1,82 @@
+rules_version = '2';
+
+// ValiDate – Firestore security rules
+// Paste into: Firebase console → Firestore Database → Rules → Publish
+//
+// Who can do what:
+//   - Each signed-in user reads and writes only their own profile, receipts and subscriptions.
+//   - A user cannot make themself admin or un-suspend themself (role/status are locked).
+//   - Admins are accounts that have a document at admins/{uid}; create it by hand in the console.
+//     Admins can read and manage everything.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function ownsExisting() {
+      return signedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    function ownsIncoming() {
+      return signedIn() && request.resource.data.userId == request.auth.uid;
+    }
+
+    // Admin markers: readable by the account itself, editable only in the console
+    match /admins/{uid} {
+      allow read: if isSelf(uid);
+      allow write: if false;
+    }
+
+    // User profiles (document id = Firebase Auth uid)
+    match /users/{uid} {
+      allow read: if isSelf(uid) || isAdmin();
+      allow create: if isSelf(uid)
+                    && request.resource.data.id == uid
+                    && request.resource.data.role == 'user'
+                    && request.resource.data.status == 'active';
+      allow update: if isAdmin()
+                    || (isSelf(uid)
+                        && request.resource.data.id == uid
+                        && request.resource.data.role == resource.data.role
+                        && request.resource.data.status == resource.data.status);
+      allow delete: if isAdmin();
+    }
+
+    // Receipts / warranties
+    match /items/{itemId} {
+      allow read, delete: if isAdmin() || ownsExisting();
+      allow create: if isAdmin() || ownsIncoming();
+      allow update: if isAdmin() || (ownsExisting() && ownsIncoming());
+    }
+
+    // Subscriptions
+    match /subscriptions/{subId} {
+      allow read, delete: if isAdmin() || ownsExisting();
+      allow create: if isAdmin() || ownsIncoming();
+      allow update: if isAdmin() || (ownsExisting() && ownsIncoming());
+    }
+
+    // Activity log: users add their own entries, only admins read or change them
+    match /activityLogs/{logId} {
+      allow create: if isAdmin() || ownsIncoming();
+      allow read, update, delete: if isAdmin();
+    }
+
+    // System settings
+    match /config/{docId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+  }
+}
