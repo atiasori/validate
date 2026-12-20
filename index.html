@@ -70,7 +70,9 @@
         .mobile-app-frame {
             width: 100%;
             min-height: 100dvh;
-            background-color: #EAF6FF;
+            background:
+                linear-gradient(180deg, rgba(244, 248, 253, 0.86) 0%, rgba(234, 243, 252, 0.94) 55%, rgba(241, 245, 249, 0.97) 100%),
+                url('https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=900&q=80') center/cover no-repeat;
             position: relative;
             display: flex;
             flex-direction: column;
@@ -79,10 +81,43 @@
             padding-bottom: env(safe-area-inset-bottom, 0px);
         }
 
+        /* Soft background image layer for the auth (login) screen */
+        .auth-bg-layer {
+            background:
+                linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(234, 246, 255, 0.88) 100%),
+                url('https://images.unsplash.com/photo-1557683316-973673baf926?auto=format&fit=crop&w=900&q=80') center/cover no-repeat;
+        }
+
+        /* Frosted glass card */
+        .glass-card {
+            background: rgba(255, 255, 255, 0.86);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            border: 1px solid rgba(255, 255, 255, 0.9);
+            box-shadow: 0 8px 28px -8px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.03);
+        }
+
+        /* Floating plus button, pinned to the bottom of the screen */
+        .fab-fixed-dock {
+            position: fixed;
+            bottom: max(22px, calc(env(safe-area-inset-bottom, 0px) + 16px));
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 35;
+            pointer-events: auto;
+        }
+
         @media (min-width: 480px) {
             .mobile-shell-outer {
                 padding: 16px;
                 align-items: center;
+                background:
+                    radial-gradient(circle at 20% 20%, rgba(36, 122, 212, 0.08), transparent 45%),
+                    radial-gradient(circle at 80% 80%, rgba(99, 102, 241, 0.06), transparent 45%),
+                    #E6EEF6;
+            }
+            .fab-fixed-dock {
+                bottom: max(38px, calc((100dvh - min(calc(100dvh - 32px), 920px)) / 2 + 22px));
             }
             .mobile-app-frame {
                 max-width: 430px;
@@ -90,7 +125,7 @@
                 min-height: 600px;
                 max-height: 920px;
                 border-radius: 36px;
-                box-shadow: 0 20px 50px -12px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(255, 255, 255, 0.85);
+                box-shadow: 0 24px 60px -16px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.9);
                 overflow-y: auto;
                 overflow-x: hidden;
             }
@@ -1003,7 +1038,7 @@
 
         function renderUserAuthScreen() {
             return wrapInMobileShell(`
-                <div class="flex-1 flex flex-col justify-between px-5 py-5 relative fade-in">
+                <div class="flex-1 flex flex-col justify-between px-5 py-5 relative fade-in auth-bg-layer">
                     <!-- Top-Left Subtle Admin Shield Icon (Forced physical top-left of app container) -->
                     <div class="w-full flex" style="direction: ltr; justify-content: flex-start;">
                         <button onclick="openAdminLoginModal()" aria-label="כניסת מנהל מערכת" title="ממשק ניהול" class="w-11 h-11 flex items-center justify-center rounded-full text-slate-400/75 hover:text-brand active:scale-95 transition">
@@ -1024,8 +1059,8 @@
                             </p>
                         </div>
 
-                        <!-- Clean Single White Auth Card -->
-                        <div class="w-full bg-white rounded-3xl p-5 sm:p-6 shadow-soft border border-white text-center">
+                        <!-- Clean Single Frosted-Glass Auth Card -->
+                        <div class="w-full glass-card rounded-[28px] p-6 text-center">
                             <h2 class="text-sm font-semibold text-slate-500 mb-4">ברוכים הבאים</h2>
 
                             <!-- Primary Prominent CTA Button -->
@@ -1327,9 +1362,9 @@
             const totalYearlySubs = totalMonthlySubs * 12;
 
             return wrapInMobileShell(`
-                <div class="flex-1 flex flex-col w-full relative pb-24">
+                <div class="flex-1 flex flex-col w-full relative pb-28">
                     <!-- Top Header -->
-                    <header class="pt-4 pb-2 px-4 flex items-center justify-between sticky top-0 bg-[#EAF6FF]/95 backdrop-blur-md z-20">
+                    <header class="pt-4 pb-2 px-4 flex items-center justify-between sticky top-0 bg-white/70 backdrop-blur-xl border-b border-white/60 z-20">
                         <div class="flex items-center gap-2.5 min-w-0">
                             ${getBrandLogoSVG('sm', false)}
                             <div class="min-w-0">
@@ -1351,7 +1386,7 @@
                     </header>
 
                     <!-- Short Explanation Line -->
-                    <div class="px-4 mb-3">
+                    <div class="px-4 mb-3 mt-2">
                         <p class="text-xs text-slate-600 leading-relaxed">
                             כל החשבוניות והמנויים שלך במקום אחד, עם תזכורת ליומן לפני שנגמרת אחריות או מתחדש מנוי
                         </p>
@@ -1392,9 +1427,9 @@
                         ${State.archiveTab === 'warranties' ? renderWarrantiesList(filteredItems) : renderSubscriptionsList(filteredSubs, totalMonthlySubs, totalYearlySubs)}
                     </main>
 
-                    <!-- Floating Plus Button (Centered inside Mobile App Frame) -->
-                    <div class="sticky bottom-5 self-center z-30 mt-4">
-                        <button onclick="State.showAddSheet = true; render();" aria-label="הוספת פריט" class="w-15 h-15 w-[60px] h-[60px] rounded-full bg-brand hover:bg-brand-dark active:scale-95 text-white shadow-float flex items-center justify-center transition">
+                    <!-- Floating Plus Button (Pinned to the bottom of the screen) -->
+                    <div class="fab-fixed-dock">
+                        <button onclick="State.showAddSheet = true; render();" aria-label="הוספת פריט" class="w-[62px] h-[62px] rounded-full bg-gradient-to-br from-[#247AD4] to-[#175BA6] active:scale-95 text-white shadow-[0_12px_28px_-4px_rgba(36,122,212,0.52)] ring-4 ring-white/80 flex items-center justify-center transition">
                             <i data-lucide="plus" class="w-7 h-7 stroke-[2.5]"></i>
                         </button>
                     </div>
@@ -1451,7 +1486,7 @@
 
         function renderSubscriptionsList(subs, totalMonthly, totalYearly) {
             const summaryCard = `
-                <div class="bg-gradient-to-l from-[#247AD4] to-[#1A5FA8] rounded-3xl p-5 text-white shadow-soft mb-4">
+                <div class="relative overflow-hidden rounded-3xl p-5 text-white shadow-soft mb-4" style="background: linear-gradient(125deg, rgba(24, 90, 173, 0.92), rgba(36, 122, 212, 0.84)), url('https://images.unsplash.com/photo-1579546929518-9e396f3cc809?auto=format&fit=crop&w=800&q=80') center/cover no-repeat;">
                     <div class="flex items-center justify-between mb-3">
                         <span class="text-xs font-medium text-blue-100">סיכום הוצאות מנויים קבועות</span>
                         <i data-lucide="wallet" class="w-5 h-5 text-blue-200"></i>
@@ -1550,7 +1585,7 @@
 
             return `
                 <div class="px-4 mb-3.5">
-                    <div class="bg-white rounded-3xl p-3.5 shadow-card border border-white">
+                    <div class="glass-card rounded-3xl p-4">
                         <div class="flex items-center justify-between mb-2">
                             <h2 class="text-sm font-extrabold text-slate-900">בקרוב</h2>
                         </div>
@@ -1562,7 +1597,7 @@
                                     const daysText = entry.daysLeft === 0 ? 'היום' : entry.daysLeft === 1 ? 'מחר' : `בעוד ${entry.daysLeft} ימים`;
                                     const clickHandler = entry.type === 'warranty' ? `openItemDetail('${entry.id}')` : `openSubDetail('${entry.id}')`;
                                     return `
-                                        <div onclick="${clickHandler}" class="py-2 first:pt-0.5 last:pb-0.5 flex items-center justify-between gap-2 cursor-pointer active:opacity-70 transition">
+                                        <div onclick="${clickHandler}" class="py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-50/60 active:opacity-70 rounded-xl px-1.5 -mx-1.5 transition">
                                             <div class="min-w-0">
                                                 <div class="text-xs font-bold text-slate-800 truncate">${entry.name}</div>
                                                 <div class="text-[11px] text-slate-500">${formatDateIL(entry.date)}</div>
