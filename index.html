@@ -225,6 +225,19 @@
         .scan-tr { top: -2px; right: -2px; border-width: 4px 4px 0 0; border-top-right-radius: 12px; }
         .scan-bl { bottom: -2px; left: -2px; border-width: 0 0 4px 4px; border-bottom-left-radius: 12px; }
         .scan-br { bottom: -2px; right: -2px; border-width: 0 4px 4px 0; border-bottom-right-radius: 12px; }
+
+        /* Moving line over the receipt while it is being read */
+        .receipt-scanning { position: relative; overflow: hidden; }
+        .receipt-scanning::after {
+            content: '';
+            position: absolute;
+            left: 0; right: 0; height: 28%;
+            top: -28%;
+            background: linear-gradient(180deg, transparent, rgba(36, 122, 212, 0.28), transparent);
+            animation: receipt-scan-move 1.6s ease-in-out infinite;
+        }
+        @keyframes receipt-scan-move { 0% { top: -28%; } 100% { top: 100%; } }
+        @media (prefers-reduced-motion: reduce) { .receipt-scanning::after { animation: none; top: 0; height: 100%; opacity: 0.4; } }
     </style>
 </head>
 <body class="min-h-[100dvh] flex flex-col">
@@ -342,6 +355,26 @@
         function getTodayStr() {
             const d = new Date();
             return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+        }
+
+        // Escape text before putting it into HTML (OCR output and user input can contain < > " ')
+        function escapeHtml(value) {
+            return String(value == null ? '' : value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        // Clean free text before saving: no HTML brackets, typographic quotes instead of raw ones
+        function cleanUserText(value) {
+            return String(value == null ? '' : value)
+                .replace(/[<>]/g, '')
+                .replace(/"/g, '״')
+                .replace(/'/g, '’')
+                .replace(/\s+/g, ' ')
+                .trim();
         }
 
         // 'YYYY-MM' of the month n months before the current one (local time, no day-31 overflow)
@@ -2174,23 +2207,12 @@
         // --- Screen 4: Receipt Camera Scan ---
         function startReceiptScan() {
             State.editingItem = null;
-            State.draftReceipt = {
-                imageData: null,
-                storeName: '',
-                productName: '',
-                category: 'other',
-                price: '',
-                purchaseDate: getTodayStr(),
-                warrantyMonths: 12,
-                hasWarranty: true,
-                expiryDate: addMonths(getTodayStr(), 12),
-                notes: '',
-                ocrStatus: '',
-                ocrRawText: ''
-            };
+            State.draftReceipt = newDraftReceipt();
             State.userScreen = 'scan';
             render();
             setTimeout(initCameraFeed, 80);
+            // Download the text engine while the user is aiming the camera
+            ReceiptOCR.warmup();
         }
 
         async function initCameraFeed() {
@@ -2205,13 +2227,21 @@
             }
 
             try {
+                // Ask for the sharpest stream the phone offers; small text needs pixels
                 activeCameraStream = await navigator.mediaDevices.getUserMedia({
-                    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+                    video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
                     audio: false
                 });
                 video.srcObject = activeCameraStream;
                 video.classList.remove('hidden');
                 if (fallbackEl) fallbackEl.classList.add('hidden');
+                const track = activeCameraStream.getVideoTracks()[0];
+                const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+                if (caps.focusMode && caps.focusMode.includes('continuous')) {
+                    track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+                }
+                const torchBtn = document.getElementById('camera-torch-btn');
+                if (torchBtn && caps.torch) torchBtn.classList.remove('hidden');
             } catch (err) {
                 if (fallbackEl) fallbackEl.classList.remove('hidden');
             }
@@ -2226,9 +2256,14 @@
                             <i data-lucide="x" class="w-5 h-5"></i>
                         </button>
                         <span class="text-sm font-bold">סריקת קבלה</span>
-                        <button onclick="openManualReceiptEntry()" class="px-3 py-1.5 rounded-full bg-white/15 backdrop-blur-md text-xs font-semibold">
-                            הזנה ידנית
-                        </button>
+                        <div class="flex items-center gap-2">
+                            <button id="camera-torch-btn" onclick="toggleCameraTorch()" aria-label="פנס" class="hidden w-10 h-10 rounded-full bg-white/15 backdrop-blur-md flex items-center justify-center text-white transition">
+                                <i data-lucide="flashlight" class="w-5 h-5"></i>
+                            </button>
+                            <button onclick="openManualReceiptEntry()" class="px-3 py-1.5 rounded-full bg-white/15 backdrop-blur-md text-xs font-semibold">
+                                הזנה ידנית
+                            </button>
+                        </div>
                     </div>
 
                     <!-- Camera Viewport -->
@@ -2249,15 +2284,17 @@
                         </div>
 
                         <!-- Scan Frame Overlay -->
-                        <div class="pointer-events-none relative w-[78%] aspect-[3/4] max-h-[65%] z-10">
+                        <div id="camera-flash" class="pointer-events-none absolute inset-0 bg-white opacity-0 transition-opacity duration-150 z-30"></div>
+                        <div id="scan-frame" class="pointer-events-none relative w-[80%] aspect-[3/4] max-h-[66%] z-10">
                             <div class="scan-corner scan-tl"></div>
                             <div class="scan-corner scan-tr"></div>
                             <div class="scan-corner scan-bl"></div>
                             <div class="scan-corner scan-br"></div>
                         </div>
-                        <p class="pointer-events-none absolute bottom-28 text-xs font-medium bg-black/50 backdrop-blur-sm px-3.5 py-1.5 rounded-full z-10">
-                            מקם את הקבלה בתוך המסגרת
-                        </p>
+                        <div class="pointer-events-none absolute bottom-24 left-4 right-4 flex flex-col items-center gap-1.5 z-10 text-center">
+                            <p class="text-xs font-bold bg-black/55 backdrop-blur-sm px-3.5 py-1.5 rounded-full">מקם את כל הקבלה בתוך המסגרת</p>
+                            <p class="text-[11px] text-white/80 bg-black/40 backdrop-blur-sm px-3 py-1 rounded-full">משטח כהה מאחור · אור טוב · החזק יציב</p>
+                        </div>
                     </div>
 
                     <!-- Bottom Controls -->
@@ -2279,19 +2316,46 @@
             `, 'bg-slate-950');
         }
 
+        let cameraTorchOn = false;
+        function toggleCameraTorch() {
+            const track = activeCameraStream && activeCameraStream.getVideoTracks()[0];
+            if (!track) return;
+            cameraTorchOn = !cameraTorchOn;
+            track.applyConstraints({ advanced: [{ torch: cameraTorchOn }] }).catch(() => { cameraTorchOn = false; });
+            const btn = document.getElementById('camera-torch-btn');
+            if (btn) btn.classList.toggle('bg-amber-400', cameraTorchOn);
+        }
+
         function captureReceiptFromCamera() {
             const video = document.getElementById('camera-video');
             if (!video || !activeCameraStream || video.videoWidth === 0) {
                 showToast('המצלמה לא פעילה. העלה תמונה מהגלריה או הזן ידנית.', 'warning');
                 return;
             }
+            // Keep only what is inside the on-screen frame (plus a margin): less background, better reading
+            const vw = video.videoWidth, vh = video.videoHeight;
+            let sx = 0, sy = 0, sw = vw, sh = vh;
+            const frame = document.getElementById('scan-frame');
+            if (frame) {
+                const vr = video.getBoundingClientRect(), fr = frame.getBoundingClientRect();
+                const k = Math.max(vr.width / vw, vr.height / vh); // object-cover scale
+                const offX = (vw * k - vr.width) / 2, offY = (vh * k - vr.height) / 2;
+                const mx = fr.width * 0.08, my = fr.height * 0.06;
+                sx = Math.max(0, (fr.left - vr.left - mx + offX) / k);
+                sy = Math.max(0, (fr.top - vr.top - my + offY) / k);
+                sw = Math.min(vw - sx, (fr.width + mx * 2) / k);
+                sh = Math.min(vh - sy, (fr.height + my * 2) / k);
+                if (sw < vw * 0.2 || sh < vh * 0.2) { sx = 0; sy = 0; sw = vw; sh = vh; }
+            }
             const canvas = document.createElement('canvas');
-            canvas.width = video.videoWidth;
-            canvas.height = video.videoHeight;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+            canvas.width = Math.round(sw);
+            canvas.height = Math.round(sh);
+            canvas.getContext('2d').drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+            const shell = document.getElementById('camera-flash');
+            if (shell) { shell.classList.remove('opacity-0'); setTimeout(() => shell.classList.add('opacity-0'), 120); }
             stopCameraStream();
+            cameraTorchOn = false;
             processReceiptImageWithOCR(dataUrl);
         }
 
@@ -2308,117 +2372,1162 @@
 
         function openManualReceiptEntry() {
             stopCameraStream();
-            State.draftReceipt = {
-                imageData: null,
-                storeName: '',
-                productName: '',
-                category: 'other',
-                price: '',
-                purchaseDate: getTodayStr(),
-                warrantyMonths: 12,
-                hasWarranty: true,
-                expiryDate: addMonths(getTodayStr(), 12),
-                notes: '',
-                ocrStatus: 'הזנה ידנית',
-                ocrRawText: ''
-            };
+            ReceiptScanner.token++;
+            State.draftReceipt = newDraftReceipt({ ocrStatus: 'הזנה ידנית' });
             State.userScreen = 'confirm-receipt';
             render();
         }
 
-        // Preprocess image on Canvas (grayscale + contrast boost) for better OCR accuracy
-        function preprocessImageForOCR(dataUrl) {
-            return new Promise((resolve) => {
-                const img = new Image();
-                img.onload = () => {
-                    const maxW = 1400;
-                    const scale = img.width > maxW ? maxW / img.width : 1;
-                    const canvas = document.createElement('canvas');
-                    canvas.width = Math.round(img.width * scale);
-                    canvas.height = Math.round(img.height * scale);
-                    const ctx = canvas.getContext('2d');
-                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        /**
+         * ============================================================================
+         * RECEIPT INTELLIGENCE ENGINE
+         * Layer 1: image preparation  ·  Layer 2: OCR  ·  Layer 3: receipt understanding
+         * ============================================================================
+         */
 
-                    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                    const d = imgData.data;
-                    const contrast = 1.45;
-                    for (let i = 0; i < d.length; i += 4) {
-                        const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-                        let enhanced = (gray - 128) * contrast + 128;
-                        enhanced = Math.max(0, Math.min(255, enhanced));
-                        d[i] = d[i + 1] = d[i + 2] = enhanced;
-                    }
-                    ctx.putImageData(imgData, 0, 0);
-                    resolve(canvas.toDataURL('image/png'));
-                };
-                img.onerror = () => resolve(dataUrl);
-                img.src = dataUrl;
-            });
-        }
+        // ---------- Layer 1: Image preparation (crop, rotate, deskew, de-shadow, sharpen) ----------
+        const ReceiptImage = {
+            loadImage(src) {
+                return new Promise((resolve, reject) => {
+                    const img = new Image();
+                    img.onload = () => resolve(img);
+                    img.onerror = reject;
+                    img.src = src;
+                });
+            },
 
-        // Smart Hebrew/English receipt parser — leaves fields blank if uncertain (never invents junk)
-        function parseReceiptOCRText(rawText) {
-            const lines = rawText
-                .split('\n')
-                .map(l => l.replace(/\s+/g, ' ').trim())
-                .filter(l => l.length >= 2);
+            // Draw an image (or canvas) onto a new canvas at a size that suits OCR
+            toWorkingCanvas(img, maxLong = 2000, minLong = 1500) {
+                const w0 = img.naturalWidth || img.width, h0 = img.naturalHeight || img.height;
+                const long = Math.max(w0, h0);
+                let scale = 1;
+                if (long > maxLong) scale = maxLong / long;
+                else if (long < minLong) scale = Math.min(2.5, minLong / long);
+                const c = document.createElement('canvas');
+                c.width = Math.max(1, Math.round(w0 * scale));
+                c.height = Math.max(1, Math.round(h0 * scale));
+                const ctx = c.getContext('2d', { willReadFrequently: true });
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, c.width, c.height);
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(img, 0, 0, c.width, c.height);
+                return c;
+            },
 
-            const result = { storeName: '', price: '', purchaseDate: '', productName: '' };
-
-            // 1. Store Name (known Israeli chains or cleanest top line)
-            const knownStores = ['שקם אלקטריק', 'מחסני חשמל', 'KSP', 'אייבורי', 'IVORY', 'באג', 'BUG', 'iDigital', 'א.ל.מ', 'דינמיקה', 'איקאה', 'IKEA', 'רמי לוי', 'שופרסל', 'סופר-פארם', 'זארה', 'הום סנטר', 'ACE'];
-            const lowerAll = rawText.toLowerCase();
-            for (const store of knownStores) {
-                if (lowerAll.includes(store.toLowerCase())) {
-                    result.storeName = store;
-                    break;
+            toGray(canvas) {
+                const { width: w, height: h } = canvas;
+                const src = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+                const data = new Uint8ClampedArray(w * h);
+                for (let i = 0, j = 0; j < data.length; i += 4, j++) {
+                    data[j] = (src[i] * 299 + src[i + 1] * 587 + src[i + 2] * 114) / 1000;
                 }
-            }
-            if (!result.storeName) {
-                const candidate = lines.slice(0, 4).find(l =>
-                    /[א-תA-Za-z]{3,}/.test(l) &&
-                    !/(חשבונית|קבלה|עוסק|מורשה|ח\.פ|מספר|תאריך|טלפון)/.test(l)
-                );
-                if (candidate && candidate.length <= 36) result.storeName = candidate;
-            }
+                return { w, h, data };
+            },
 
-            // 2. Date (DD/MM/YYYY or DD.MM.YY or YYYY-MM-DD)
-            const dateRegex = /\b(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})\b/;
-            for (const line of lines) {
-                const m = line.match(dateRegex);
-                if (m) {
-                    let day = parseInt(m[1], 10);
-                    let month = parseInt(m[2], 10);
-                    let year = parseInt(m[3], 10);
-                    if (year < 100) year += 2000;
-                    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 2018 && year <= 2030) {
-                        result.purchaseDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-                        break;
-                    }
+            grayToCanvas(g) {
+                const c = document.createElement('canvas');
+                c.width = g.w; c.height = g.h;
+                const ctx = c.getContext('2d', { willReadFrequently: true });
+                const out = ctx.createImageData(g.w, g.h);
+                const o = out.data;
+                for (let j = 0, i = 0; j < g.data.length; j++, i += 4) {
+                    o[i] = o[i + 1] = o[i + 2] = g.data[j];
+                    o[i + 3] = 255;
                 }
-            }
+                ctx.putImageData(out, 0, 0);
+                return c;
+            },
 
-            // 3. Total Price (prefer lines containing סה"כ / לתשלום / total / ₪)
-            const totalLines = lines.filter(l => /(סה.?כ|לתשלום|סכום|total|₪|nis)/i.test(l));
-            const searchPriceIn = totalLines.length > 0 ? totalLines : lines;
-            const foundAmounts = [];
-            for (const line of searchPriceIn) {
-                const matches = line.match(/\b\d{1,3}(?:,\d{3})*(?:\.\d{1,2})\b|\b\d{2,5}\b/g);
-                if (matches) {
-                    matches.forEach(numStr => {
-                        const val = parseFloat(numStr.replace(/,/g, ''));
-                        if (val >= 5 && val <= 50000 && !(val >= 2018 && val <= 2030 && Number.isInteger(val))) {
-                            foundAmounts.push(val);
+            // Box-average downscale so the longest side is about `target` pixels
+            downscale(g, target) {
+                const f = Math.max(1, Math.ceil(Math.max(g.w, g.h) / target));
+                const w = Math.floor(g.w / f), h = Math.floor(g.h / f);
+                const data = new Uint8ClampedArray(w * h);
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        let s = 0;
+                        for (let dy = 0; dy < f; dy++) {
+                            const row = (y * f + dy) * g.w + x * f;
+                            for (let dx = 0; dx < f; dx++) s += g.data[row + dx];
                         }
+                        data[y * w + x] = s / (f * f);
+                    }
+                }
+                return { w, h, data, factor: f };
+            },
+
+            otsu(data) {
+                const hist = new Array(256).fill(0);
+                for (let i = 0; i < data.length; i++) hist[data[i]]++;
+                const total = data.length;
+                let sum = 0;
+                for (let t = 0; t < 256; t++) sum += t * hist[t];
+                let sumB = 0, wB = 0, best = 0, threshold = 127;
+                for (let t = 0; t < 256; t++) {
+                    wB += hist[t];
+                    if (!wB) continue;
+                    const wF = total - wB;
+                    if (!wF) break;
+                    sumB += t * hist[t];
+                    const mB = sumB / wB, mF = (sum - sumB) / wF;
+                    const between = wB * wF * (mB - mF) * (mB - mF);
+                    if (between > best) { best = between; threshold = t; }
+                }
+                return threshold;
+            },
+
+            // Sharpness (variance of the Laplacian) and brightness, measured on a small copy
+            measureQuality(g) {
+                const s = this.downscale(g, 700);
+                let sum = 0, sumSq = 0, n = 0, bright = 0;
+                for (let y = 1; y < s.h - 1; y++) {
+                    for (let x = 1; x < s.w - 1; x++) {
+                        const i = y * s.w + x;
+                        const lap = 4 * s.data[i] - s.data[i - 1] - s.data[i + 1] - s.data[i - s.w] - s.data[i + s.w];
+                        sum += lap; sumSq += lap * lap; n++;
+                        bright += s.data[i];
+                    }
+                }
+                const mean = sum / n;
+                return { sharpness: sumSq / n - mean * mean, brightness: bright / n };
+            },
+
+            // Find the receipt paper (largest bright region) and return its box, or null when unsure
+            findPaper(g) {
+                const s = this.downscale(g, 320);
+                const otsuT = this.otsu(s.data);
+                let darkSum = 0, darkN = 0;
+                for (let i = 0; i < s.data.length; i++) if (s.data[i] < otsuT) { darkSum += s.data[i]; darkN++; }
+                const t = darkN ? (darkSum / darkN + otsuT) / 2 : otsuT;
+                const mask = new Uint8Array(s.w * s.h);
+                for (let i = 0; i < mask.length; i++) mask[i] = s.data[i] > t ? 1 : 0;
+                const seen = new Uint8Array(mask.length);
+                const stack = new Int32Array(mask.length);
+                let best = null;
+                for (let start = 0; start < mask.length; start++) {
+                    if (!mask[start] || seen[start]) continue;
+                    let top = 0, count = 0, minX = s.w, maxX = 0, minY = s.h, maxY = 0;
+                    stack[top++] = start; seen[start] = 1;
+                    while (top) {
+                        const i = stack[--top];
+                        const x = i % s.w, y = (i / s.w) | 0;
+                        count++;
+                        if (x < minX) minX = x; if (x > maxX) maxX = x;
+                        if (y < minY) minY = y; if (y > maxY) maxY = y;
+                        if (x > 0 && mask[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack[top++] = i - 1; }
+                        if (x < s.w - 1 && mask[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack[top++] = i + 1; }
+                        if (y > 0 && mask[i - s.w] && !seen[i - s.w]) { seen[i - s.w] = 1; stack[top++] = i - s.w; }
+                        if (y < s.h - 1 && mask[i + s.w] && !seen[i + s.w]) { seen[i + s.w] = 1; stack[top++] = i + s.w; }
+                    }
+                    if (!best || count > best.count) best = { count, minX, maxX, minY, maxY };
+                }
+                if (!best) return null;
+                const bw = best.maxX - best.minX + 1, bh = best.maxY - best.minY + 1;
+                const boxRatio = (bw * bh) / (s.w * s.h);
+                const fill = best.count / (bw * bh);
+                if (boxRatio < 0.15 || boxRatio > 0.9 || fill < 0.45) return null;
+                // The paper must be clearly brighter than what surrounds it
+                let inSum = 0, inN = 0, outSum = 0, outN = 0;
+                for (let y = 0; y < s.h; y++) {
+                    for (let x = 0; x < s.w; x++) {
+                        const v = s.data[y * s.w + x];
+                        if (x >= best.minX && x <= best.maxX && y >= best.minY && y <= best.maxY) { inSum += v; inN++; }
+                        else { outSum += v; outN++; }
+                    }
+                }
+                if (!outN || inSum / inN - outSum / outN < 25) return null;
+                const pad = 0.025;
+                const f = s.factor;
+                const x0 = Math.max(0, Math.floor((best.minX - bw * pad) * f));
+                const y0 = Math.max(0, Math.floor((best.minY - bh * pad) * f));
+                const x1 = Math.min(g.w, Math.ceil((best.maxX + 1 + bw * pad) * f));
+                const y1 = Math.min(g.h, Math.ceil((best.maxY + 1 + bh * pad) * f));
+                return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+            },
+
+            // Dark "ink" points on a small copy, used to measure text-line direction and tilt
+            inkPoints(g) {
+                const s = this.downscale(g, 640);
+                const r = 7, pts = [];
+                const integral = new Float64Array((s.w + 1) * (s.h + 1));
+                for (let y = 0; y < s.h; y++) {
+                    let rowSum = 0;
+                    for (let x = 0; x < s.w; x++) {
+                        rowSum += s.data[y * s.w + x];
+                        integral[(y + 1) * (s.w + 1) + x + 1] = integral[y * (s.w + 1) + x + 1] + rowSum;
+                    }
+                }
+                for (let y = 0; y < s.h; y += 1) {
+                    for (let x = 0; x < s.w; x += 1) {
+                        const x0 = Math.max(0, x - r), x1 = Math.min(s.w, x + r + 1);
+                        const y0 = Math.max(0, y - r), y1 = Math.min(s.h, y + r + 1);
+                        const area = (x1 - x0) * (y1 - y0);
+                        const mean = (integral[y1 * (s.w + 1) + x1] - integral[y0 * (s.w + 1) + x1] - integral[y1 * (s.w + 1) + x0] + integral[y0 * (s.w + 1) + x0]) / area;
+                        if (s.data[y * s.w + x] < mean - 18) pts.push(x, y);
+                    }
+                }
+                // Keep the work bounded on busy images
+                if (pts.length > 80000) {
+                    const step = Math.ceil(pts.length / 80000) * 2;
+                    const thin = [];
+                    for (let i = 0; i < pts.length; i += step) thin.push(pts[i], pts[i + 1]);
+                    return { pts: thin, w: s.w, h: s.h };
+                }
+                return { pts, w: s.w, h: s.h };
+            },
+
+            // How strongly ink lines up into horizontal rows at a given angle (higher = straighter text lines)
+            projectionScore(ink, angleDeg, swapAxes = false) {
+                const a = angleDeg * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
+                const size = Math.ceil(Math.hypot(ink.w, ink.h)) + 2;
+                const bins = new Float64Array(size * 2);
+                const pts = ink.pts;
+                for (let i = 0; i < pts.length; i += 2) {
+                    const x = swapAxes ? pts[i + 1] : pts[i];
+                    const y = swapAxes ? pts[i] : pts[i + 1];
+                    const yy = Math.round(-x * sin + y * cos) + size;
+                    bins[yy]++;
+                }
+                let score = 0;
+                for (let i = 1; i < bins.length; i++) {
+                    const d = bins[i] - bins[i - 1];
+                    score += d * d;
+                }
+                return score;
+            },
+
+            // Returns { rotate90, angle } — whether text runs vertically, and the small tilt to undo
+            detectOrientation(g) {
+                const ink = this.inkPoints(g);
+                if (ink.pts.length < 400) return { rotate90: false, angle: 0 };
+                const bestTilt = (swap) => {
+                    let best = { angle: 0, score: -1 };
+                    for (let a = -15; a <= 15; a += 0.75) {
+                        const s = this.projectionScore(ink, a, swap);
+                        if (s > best.score) best = { angle: a, score: s };
+                    }
+                    for (let a = best.angle - 0.6; a <= best.angle + 0.6; a += 0.15) {
+                        const s = this.projectionScore(ink, a, swap);
+                        if (s > best.score) best = { angle: a, score: s };
+                    }
+                    return best;
+                };
+                const normal = bestTilt(false);
+                const sideways = bestTilt(true);
+                if (sideways.score > normal.score * 1.6) return { rotate90: true, angle: -sideways.angle };
+                return { rotate90: false, angle: normal.angle };
+            },
+
+            rotateCanvas(canvas, degrees) {
+                const rad = degrees * Math.PI / 180;
+                const sin = Math.abs(Math.sin(rad)), cos = Math.abs(Math.cos(rad));
+                const w = Math.round(canvas.width * cos + canvas.height * sin);
+                const h = Math.round(canvas.width * sin + canvas.height * cos);
+                const c = document.createElement('canvas');
+                c.width = w; c.height = h;
+                const ctx = c.getContext('2d', { willReadFrequently: true });
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, w, h);
+                ctx.translate(w / 2, h / 2);
+                ctx.rotate(rad);
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+                return c;
+            },
+
+            cropCanvas(canvas, r) {
+                const c = document.createElement('canvas');
+                c.width = r.w; c.height = r.h;
+                c.getContext('2d', { willReadFrequently: true }).drawImage(canvas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+                return c;
+            },
+
+            // Remove shadows and uneven light: divide by a smooth estimate of the paper brightness
+            flattenLighting(g) {
+                const block = Math.max(16, Math.round(Math.min(g.w, g.h) / 36));
+                const gw = Math.ceil(g.w / block), gh = Math.ceil(g.h / block);
+                let grid = new Float32Array(gw * gh);
+                for (let by = 0; by < gh; by++) {
+                    for (let bx = 0; bx < gw; bx++) {
+                        // A high percentile of the block approximates the paper under the text
+                        const hist = new Uint16Array(32);
+                        let n = 0;
+                        const yEnd = Math.min(g.h, (by + 1) * block), xEnd = Math.min(g.w, (bx + 1) * block);
+                        for (let y = by * block; y < yEnd; y += 2) {
+                            for (let x = bx * block; x < xEnd; x += 2) { hist[g.data[y * g.w + x] >> 3]++; n++; }
+                        }
+                        let acc = 0, v = 255;
+                        const target = n * 0.1;
+                        for (let b = 31; b >= 0; b--) { acc += hist[b]; if (acc >= target) { v = b * 8 + 4; break; } }
+                        grid[by * gw + bx] = v;
+                    }
+                }
+                for (let pass = 0; pass < 2; pass++) {
+                    const next = new Float32Array(grid.length);
+                    for (let y = 0; y < gh; y++) {
+                        for (let x = 0; x < gw; x++) {
+                            let s = 0, c = 0;
+                            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+                                const yy = y + dy, xx = x + dx;
+                                if (yy >= 0 && yy < gh && xx >= 0 && xx < gw) { s += grid[yy * gw + xx]; c++; }
+                            }
+                            next[y * gw + x] = s / c;
+                        }
+                    }
+                    grid = next;
+                }
+                const out = new Uint8ClampedArray(g.data.length);
+                for (let y = 0; y < g.h; y++) {
+                    const fy = Math.min(gh - 1.001, Math.max(0, y / block - 0.5));
+                    const y0 = Math.floor(fy), ty = fy - y0, y1 = Math.min(gh - 1, y0 + 1);
+                    for (let x = 0; x < g.w; x++) {
+                        const fx = Math.min(gw - 1.001, Math.max(0, x / block - 0.5));
+                        const x0 = Math.floor(fx), tx = fx - x0, x1 = Math.min(gw - 1, x0 + 1);
+                        const bg = (grid[y0 * gw + x0] * (1 - tx) + grid[y0 * gw + x1] * tx) * (1 - ty) +
+                                   (grid[y1 * gw + x0] * (1 - tx) + grid[y1 * gw + x1] * tx) * ty;
+                        out[y * g.w + x] = g.data[y * g.w + x] * 255 / Math.max(bg, 40);
+                    }
+                }
+                return { w: g.w, h: g.h, data: out };
+            },
+
+            // Stretch contrast between the 1st and 99th percentiles
+            stretch(g) {
+                const hist = new Uint32Array(256);
+                for (let i = 0; i < g.data.length; i++) hist[g.data[i]]++;
+                const lowTarget = g.data.length * 0.01, highTarget = g.data.length * 0.99;
+                let acc = 0, lo = 0, hi = 255;
+                for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= lowTarget) { lo = v; break; } }
+                acc = 0;
+                for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= highTarget) { hi = v; break; } }
+                if (hi - lo < 30) return g;
+                const out = new Uint8ClampedArray(g.data.length);
+                const k = 255 / (hi - lo);
+                for (let i = 0; i < g.data.length; i++) out[i] = (g.data[i] - lo) * k;
+                return { w: g.w, h: g.h, data: out };
+            },
+
+            // Mild unsharp mask to crisp up soft letters
+            sharpen(g, amount = 0.6) {
+                const { w, h, data } = g;
+                const out = new Uint8ClampedArray(data.length);
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        const i = y * w + x;
+                        if (x === 0 || y === 0 || x === w - 1 || y === h - 1) { out[i] = data[i]; continue; }
+                        const blur = (data[i - w - 1] + data[i - w] + data[i - w + 1] + data[i - 1] + data[i] + data[i + 1] + data[i + w - 1] + data[i + w] + data[i + w + 1]) / 9;
+                        out[i] = data[i] + amount * (data[i] - blur);
+                    }
+                }
+                return { w, h, data: out };
+            },
+
+            // Adaptive (Bradley) threshold: black text on white, robust to leftover gradients
+            binarize(g) {
+                const { w, h, data } = g;
+                const r = Math.max(8, Math.round(Math.max(w, h) / 60));
+                const integral = new Uint32Array((w + 1) * (h + 1));
+                for (let y = 0; y < h; y++) {
+                    let rowSum = 0;
+                    for (let x = 0; x < w; x++) {
+                        rowSum += data[y * w + x];
+                        integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + rowSum;
+                    }
+                }
+                const out = new Uint8ClampedArray(data.length);
+                for (let y = 0; y < h; y++) {
+                    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+                    for (let x = 0; x < w; x++) {
+                        const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+                        const area = (x1 - x0) * (y1 - y0);
+                        const sum = integral[y1 * (w + 1) + x1] - integral[y0 * (w + 1) + x1] - integral[y1 * (w + 1) + x0] + integral[y0 * (w + 1) + x0];
+                        out[y * w + x] = data[y * w + x] * area < sum * 0.86 ? 0 : 255;
+                    }
+                }
+                return { w, h, data: out };
+            },
+
+            /**
+             * Full preparation. Returns canvases ready for OCR:
+             *  clean  – shadow-free, contrast-stretched, sharpened grayscale
+             *  binary – adaptive black & white version of the same
+             *  quality – { blurry, dark } hints for the user
+             */
+            async prepare(dataUrl) {
+                const img = await this.loadImage(dataUrl);
+                let canvas = this.toWorkingCanvas(img);
+                let gray = this.toGray(canvas);
+
+                const q = this.measureQuality(gray);
+                const quality = { blurry: q.sharpness < 45, dark: q.brightness < 70, sharpness: Math.round(q.sharpness), brightness: Math.round(q.brightness) };
+
+                const paper = this.findPaper(gray);
+                if (paper) {
+                    canvas = this.cropCanvas(canvas, paper);
+                    if (Math.max(canvas.width, canvas.height) < 1400) canvas = this.toWorkingCanvas(canvas, 2000, 1400);
+                    gray = this.toGray(canvas);
+                }
+
+                const orient = this.detectOrientation(gray);
+                const base90 = orient.rotate90 ? 90 : 0;
+                const tilt = Math.abs(orient.angle) > 0.3 ? orient.angle : 0;
+                if (base90 || tilt) {
+                    // Straighten, then measure again; if the text is still tilted, the other direction was right
+                    const tryTurn = (deg) => {
+                        const c = this.rotateCanvas(canvas, deg);
+                        const g = this.toGray(c);
+                        const check = this.detectOrientation(g);
+                        return { c, g, residual: Math.abs(check.angle) + (check.rotate90 ? 90 : 0) };
+                    };
+                    let best = tryTurn(base90 - tilt);
+                    if (best.residual > 1.2) {
+                        for (const deg of [base90 + tilt, base90 ? -base90 - tilt : null, base90 ? -base90 + tilt : null]) {
+                            if (deg === null) continue;
+                            const alt = tryTurn(deg);
+                            if (alt.residual < best.residual) best = alt;
+                            if (best.residual <= 1.2) break;
+                        }
+                    }
+                    canvas = best.c;
+                    gray = best.g;
+                }
+
+                const flat = this.stretch(this.flattenLighting(gray));
+                const clean = this.sharpen(flat, 0.6);
+                const binary = this.binarize(flat);
+
+                return {
+                    clean: this.grayToCanvas(clean),
+                    binary: this.grayToCanvas(binary),
+                    quality,
+                    steps: { cropped: Boolean(paper), rotated90: orient.rotate90, deskew: Math.round(orient.angle * 10) / 10 }
+                };
+            }
+        };
+
+        // ---------- Layer 2: OCR engine (one shared Tesseract worker, several passes) ----------
+        const ReceiptOCR = {
+            worker: null,
+            loading: null,
+            listener: null,
+
+            available() {
+                return typeof Tesseract !== 'undefined' && typeof Tesseract.createWorker === 'function';
+            },
+
+            getWorker() {
+                if (this.worker) return Promise.resolve(this.worker);
+                if (!this.loading) {
+                    this.loading = (async () => {
+                        const w = await Tesseract.createWorker('heb+eng', 1, {
+                            logger: m => { if (this.listener) this.listener(m); }
+                        });
+                        await w.setParameters({ preserve_interword_spaces: '1', user_defined_dpi: '300' });
+                        this.worker = w;
+                        return w;
+                    })().catch(err => { this.loading = null; throw err; });
+                }
+                return this.loading;
+            },
+
+            // Start downloading the engine while the user is still aiming the camera
+            warmup() {
+                if (this.available()) this.getWorker().catch(() => {});
+            },
+
+            normalizeResult(data) {
+                const lines = [];
+                const src = (data && Array.isArray(data.lines) && data.lines.length) ? data.lines : null;
+                if (src) {
+                    src.forEach(l => {
+                        const text = (l.text || '').replace(/\s+/g, ' ').trim();
+                        if (text) lines.push({
+                            text,
+                            confidence: Math.round(l.confidence || 0),
+                            bbox: l.bbox || null,
+                            words: (l.words || []).map(w => ({ text: w.text, bbox: w.bbox, confidence: Math.round(w.confidence || 0) }))
+                        });
+                    });
+                } else {
+                    (data && data.text ? data.text : '').split('\n').forEach(t => {
+                        const text = t.replace(/\s+/g, ' ').trim();
+                        if (text) lines.push({ text, confidence: Math.round((data && data.confidence) || 0), bbox: null });
                     });
                 }
-            }
-            if (foundAmounts.length > 0) {
-                result.price = String(Math.max(...foundAmounts));
-            }
+                const letters = lines.reduce((s, l) => s + l.text.length, 0);
+                const meanConf = letters ? lines.reduce((s, l) => s + l.confidence * l.text.length, 0) / letters : 0;
+                return { lines, confidence: Math.round(meanConf), text: lines.map(l => l.text).join('\n') };
+            },
 
-            return result;
-        }
+            async read(canvas, psm) {
+                const w = await this.getWorker();
+                await w.setParameters({ tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: '' });
+                const { data } = await w.recognize(canvas);
+                return this.normalizeResult(data);
+            },
+
+            // Re-read one line with digits only – used to double-check the total
+            async readDigits(canvas) {
+                const w = await this.getWorker();
+                await w.setParameters({ tessedit_pageseg_mode: '7', tessedit_char_whitelist: '0123456789.,' });
+                try {
+                    const { data } = await w.recognize(canvas);
+                    return { text: (data && data.text || '').trim(), confidence: Math.round((data && data.confidence) || 0) };
+                } finally {
+                    await w.setParameters({ tessedit_char_whitelist: '' });
+                }
+            }
+        };
+
+        // ---------- Layer 3: Receipt understanding (Israeli receipts, Hebrew + English) ----------
+        const ReceiptParser = {
+            STORES: [
+                { name: 'KSP', aliases: ['KSP', 'ק.ס.פ', 'קיי אס פי', 'קי.אס.פי'], domains: ['ksp'], category: 'electronics' },
+                { name: 'אייבורי', aliases: ['אייבורי', 'IVORY', 'איבורי'], domains: ['ivory'], category: 'electronics' },
+                { name: 'באג', aliases: ['BUG', 'באג מולטיסיסטם', 'באג'], domains: ['bug'], category: 'electronics' },
+                { name: 'שקם אלקטריק', aliases: ['שקם אלקטריק', 'שקם', 'SHEKEM'], domains: ['shekem-electric', 'shekem'], category: 'appliances' },
+                { name: 'מחסני חשמל', aliases: ['מחסני חשמל', 'PAYNGO', 'פיינגו'], domains: ['payngo', 'machsanei'], category: 'appliances' },
+                { name: 'א.ל.מ', aliases: ['א.ל.מ', 'אלמ', 'ALM'], domains: ['alm'], category: 'appliances' },
+                { name: 'אלקטרה', aliases: ['אלקטרה', 'ELECTRA'], domains: ['electra'], category: 'appliances' },
+                { name: 'iDigital', aliases: ['IDIGITAL', 'איי דיגיטל', 'אידיגיטל', "איידיג'יטל"], domains: ['idigital'], category: 'mobile' },
+                { name: 'iStore', aliases: ['ISTORE', 'אייסטור'], domains: ['istore'], category: 'mobile' },
+                { name: 'Office Depot', aliases: ['OFFICE DEPOT', 'אופיס דיפו'], domains: ['officedepot'], category: 'electronics' },
+                { name: 'LastPrice', aliases: ['LASTPRICE', 'לאסט פרייס'], domains: ['lastprice'], category: 'electronics' },
+                { name: 'ביג אלקטריק', aliases: ['ביג אלקטריק', 'BIG ELECTRIC'], domains: ['big-electric'], category: 'appliances' },
+                { name: 'נטו המון', aliases: ['נטו המון'], domains: ['netohamon'], category: 'appliances' },
+                { name: 'סמסונג', aliases: ['SAMSUNG', 'סמסונג'], domains: ['samsung'], category: 'mobile' },
+                { name: 'שיאומי', aliases: ['XIAOMI', 'שיאומי', 'MI STORE'], domains: ['xiaomi', 'mi'], category: 'mobile' },
+                { name: 'פלאפון', aliases: ['פלאפון', 'PELEPHONE'], domains: ['pelephone'], category: 'mobile' },
+                { name: 'סלקום', aliases: ['סלקום', 'CELLCOM'], domains: ['cellcom'], category: 'mobile' },
+                { name: 'פרטנר', aliases: ['פרטנר', 'PARTNER'], domains: ['partner'], category: 'mobile' },
+                { name: 'הוט', aliases: ['HOT MOBILE', 'הוט מובייל'], domains: ['hotmobile', 'hot'], category: 'mobile' },
+                { name: 'איקאה', aliases: ['איקאה', 'IKEA'], domains: ['ikea'], category: 'furniture' },
+                { name: 'הום סנטר', aliases: ['הום סנטר', 'HOME CENTER'], domains: ['homecenter'], category: 'furniture' },
+                { name: 'ACE', aliases: ['ACE', 'אייס'], domains: ['ace'], category: 'furniture' },
+                { name: 'פוקס הום', aliases: ['פוקס הום', 'FOX HOME'], domains: ['foxhome'], category: 'furniture' },
+                { name: 'עמינח', aliases: ['עמינח', 'AMINACH'], domains: ['aminach'], category: 'furniture' },
+                { name: 'ביתילי', aliases: ['ביתילי', 'BEITILI'], domains: ['beitili'], category: 'furniture' },
+                { name: 'הולמס פלייס', aliases: ['הולמס פלייס'], domains: ['holmesplace'], category: 'other' },
+                { name: 'המשביר לצרכן', aliases: ['המשביר לצרכן', 'המשביר'], domains: ['hamashbir'], category: 'other' },
+                { name: 'שופרסל', aliases: ['שופרסל', 'SHUFERSAL'], domains: ['shufersal'], category: 'other' },
+                { name: 'רמי לוי', aliases: ['רמי לוי', 'RAMI LEVY'], domains: ['rami-levy', 'ramilevy'], category: 'other' },
+                { name: 'ויקטורי', aliases: ['ויקטורי', 'VICTORY'], domains: ['victory'], category: 'other' },
+                { name: 'יוחננוף', aliases: ['יוחננוף'], domains: ['yochananof'], category: 'other' },
+                { name: 'אושר עד', aliases: ['אושר עד'], domains: ['osherad'], category: 'other' },
+                { name: 'יינות ביתן', aliases: ['יינות ביתן'], domains: ['ybitan'], category: 'other' },
+                { name: 'טיב טעם', aliases: ['טיב טעם'], domains: ['tivtaam'], category: 'other' },
+                { name: 'קרפור', aliases: ['קרפור', 'CARREFOUR'], domains: ['carrefour'], category: 'other' },
+                { name: 'סופר-פארם', aliases: ['סופר-פארם', 'סופר פארם', 'SUPER-PHARM', 'SUPER PHARM'], domains: ['super-pharm'], category: 'other' },
+                { name: 'BE', aliases: ['BE PHARM', 'בי פארם'], domains: ['bestore'], category: 'other' },
+                { name: 'גוד פארם', aliases: ['גוד פארם', 'GOOD PHARM'], domains: ['goodpharm'], category: 'other' },
+                { name: 'פוקס', aliases: ['FOX', 'פוקס'], domains: ['fox'], category: 'other' },
+                { name: 'קסטרו', aliases: ['קסטרו', 'CASTRO'], domains: ['castro'], category: 'other' },
+                { name: 'זארה', aliases: ['זארה', 'ZARA'], domains: ['zara'], category: 'other' },
+                { name: 'H&M', aliases: ['H&M', 'H & M'], domains: ['hm'], category: 'other' },
+                { name: 'רנואר', aliases: ['רנואר', 'RENUAR'], domains: ['renuar'], category: 'other' },
+                { name: 'טרמינל X', aliases: ['TERMINAL X', 'טרמינל איקס'], domains: ['terminalx'], category: 'other' },
+                { name: 'מגה ספורט', aliases: ['מגה ספורט', 'MEGA SPORT'], domains: ['megasport'], category: 'other' },
+                { name: 'דקטלון', aliases: ['דקטלון', 'DECATHLON'], domains: ['decathlon'], category: 'other' },
+                { name: 'אמזון', aliases: ['AMAZON', 'אמזון'], domains: ['amazon'], category: 'electronics' },
+                { name: 'עלי אקספרס', aliases: ['ALIEXPRESS', 'עלי אקספרס'], domains: ['aliexpress'], category: 'electronics' }
+            ],
+
+            CATEGORY_WORDS: {
+                electronics: ['מחשב', 'לפטופ', 'מחשב נייד', 'מקלדת', 'עכבר', 'מסך מחשב', 'מדפסת', 'סורק', 'כונן', 'דיסק', 'נתב', 'ראוטר', 'מצלמה', 'קונסולה', 'פלייסטיישן', 'נינטנדו', 'כרטיס מסך', 'מעבד', 'זיכרון', 'LAPTOP', 'MACBOOK', 'MONITOR', 'PRINTER', 'KEYBOARD', 'MOUSE', 'SSD', 'ROUTER', 'PLAYSTATION', 'PS5', 'XBOX', 'NINTENDO', 'GOPRO', 'CANON', 'NIKON', 'LENOVO', 'DELL', 'ASUS', 'ACER', 'MSI', 'LOGITECH', 'HP '],
+                appliances: ['מקרר', 'מקפיא', 'מכונת כביסה', 'כביסה', 'מייבש', 'מדיח', 'תנור', 'כיריים', 'מיקרוגל', 'מזגן', 'שואב', 'קומקום', 'טוסטר', 'בלנדר', 'מיקסר', 'מעבד מזון', 'מכונת קפה', 'מגהץ', 'מאוורר', 'מפזר חום', 'מייבש שיער', 'מחליק', 'סיר', 'טיגון', 'מטהר', 'DYSON', 'BOSCH', 'ELECTROLUX', 'TADIRAN', 'תדיראן', 'BEKO', 'WHIRLPOOL', 'NESPRESSO', 'נספרסו', 'DELONGHI', 'KENWOOD', 'NINJA', "נינג'ה", 'AIRFRYER', 'SIEMENS', 'MIELE', 'HAIER', 'SHARP', 'ROBOROCK'],
+                mobile: ['HEADPHONES', 'טלפון', 'סלולרי', 'סמארטפון', 'אייפון', 'גלקסי', 'שעון חכם', 'מטען', 'כיסוי', 'מגן מסך', 'אוזניות', 'טאבלט', 'אייפד', 'IPHONE', 'GALAXY', 'XIAOMI', 'REDMI', 'PIXEL', 'AIRPODS', 'IPAD', 'APPLE WATCH', 'SMARTWATCH', 'EARBUDS', 'ONEPLUS', 'HUAWEI'],
+                tv: ['טלוויזיה', 'טלויזיה', 'מקרן', 'רמקול', 'סאונד בר', 'מערכת שמע', 'מגבר', 'רסיבר', 'TV', 'OLED', 'QLED', 'SOUNDBAR', 'JBL', 'BOSE', 'SONOS', 'SONY', 'LG ', 'HISENSE', 'TCL'],
+                furniture: ['ספה', 'כורסה', 'מיטה', 'מזרן', 'ארון', 'שולחן', 'כיסא', 'כסא', 'מדף', 'שידה', 'קומודה', 'ספריה', 'וילון', 'שטיח', 'מנורה', 'כרית', 'שמיכה', 'SOFA', 'TABLE', 'CHAIR', 'MATTRESS']
+            },
+
+            MONTHS: {
+                'ינואר': 1, 'פברואר': 2, 'מרץ': 3, 'מרס': 3, 'אפריל': 4, 'מאי': 5, 'יוני': 6, 'יולי': 7, 'אוגוסט': 8, 'ספטמבר': 9, 'אוקטובר': 10, 'נובמבר': 11, 'דצמבר': 12,
+                'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6, 'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12
+            },
+
+            RX: {
+                payable: /לתשלום|לחיוב|סכום\s*לתשלום|total\s*due|amount\s*due|balance\s*due|grand\s*total|amount\s*paid/i,
+                totalVat: /ס[הח]"?\s?כ\s*(כולל|כ\.?\s?מע"?מ)|total\s*inc/i,
+                total: /ס[הח]["']{0,2}\s?כ|סהכ|סך\s*ה?כו?ל|total\b|סכום\s*כולל/i,
+                subtotal: /לפני\s*מע"?מ|ללא\s*מע"?מ|חייב\s*במע"?מ|פטור\s*ממע"?מ|subtotal|sub\s*total|ביניים|net\b/i,
+                vat: /מע"?מ|מעמ|vat\b|\btax\b/i,
+                payment: /אשראי|כרטיס|ויזה|visa|master|ישראכרט|אמריקן|דיינרס|מזומן|cash|credit|שולם|תשלום\s*ב|\bbit\b|ביט|paybox|apple\s*pay|google\s*pay/i,
+                change: /עודף|\bchange\b/i,
+                discount: /הנחה|discount|חסכת|חיסכון|קופון|coupon|זיכוי/i,
+                itemCount: /פריטים|פריט|\bitems?\b|כמות|\bqty\b/i,
+                points: /נקודות|points|יתרה|מועדון|כוכבים/i,
+                shekel: /₪|ש"ח|(^|[^א-ת])שח(?![א-ת])|\bnis\b|\bils\b/i,
+                headerNoise: /חשבונית|קבלה|עוסק|ח\.?\s?פ|ע\.?\s?מ(?![א-ת])|טל[\s:.'"]|טלפון|פקס|כתובת|רח['"\s]|רחוב|סניף|www|http|@|תאריך|שעה|קופה|קופאי|מס['"]|העתק|מקור|נאמן למקור|\binvoice\b|\breceipt\b|\btax\b|\btel\b|\bphone\b|\bdate\b|\bcashier\b|\bbranch\b|\bcopy\b|\boriginal\b|\bltd\b/i,
+                dateHint: /תאריך|date|הופק|מועד|ת\.\s?הפקה|ת\.\s?רכישה/i,
+                notPurchaseDate: /תוקף|valid|exp|בתוקף|אחריות\s*עד|warranty|החזרה\s*עד|לפני\s*ה?תאריך/i,
+                warranty: /אחריות|warranty|guarantee/i,
+                noWarranty: /ללא\s*אחריות|אין\s*אחריות|no\s*warranty/i,
+                warrantyUntil: /(אחריות|warranty)[^0-9]{0,20}(עד|until|exp|בתוקף)|(תוקף|תום)\s*(ה)?אחריות/i
+            },
+
+            normalize(text) {
+                return String(text || '')
+                    // Invisible direction marks that the OCR engine inserts between Hebrew and numbers
+                    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c\ufeff]/g, ' ')
+                    // Hebrew glued to digits ("שעה18:42", "36חודשים")
+                    .replace(/([א-ת])(\d)/g, '$1 $2')
+                    .replace(/(\d)([א-ת])/g, '$1 $2')
+                    // Date glued to the time ("12.11.2609:15")
+                    .replace(/(\d{1,2}[./-]\d{1,2}[./-](?:\d{4}|\d{2}))(\d{1,2}:\d{2})/g, '$1 $2')
+                    .replace(/[״”“„]/g, '"')
+                    .replace(/[׳’‘`´]/g, "'")
+                    .replace(/[‐‑‒–—―−]/g, '-')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    // Common OCR mix-ups inside numbers: O→0, l/I/|→1
+                    .replace(/(\d)[Oo](?=\d|[.,]\d)/g, '$10')
+                    .replace(/(\d)[Il|](?=\d|[.,]\d)/g, '$11')
+                    .replace(/(\d)\s+([.,])\s*(\d{2})(?!\d)/g, '$1$2$3')
+                    .replace(/(\d)([.,])\s+(\d{2})(?!\d)/g, '$1$2$3');
+            },
+
+            compact(s) {
+                return String(s || '').toLowerCase().replace(/["'.\-\s_]/g, '');
+            },
+
+            levenshtein(a, b) {
+                if (a === b) return 0;
+                const m = a.length, n = b.length;
+                if (!m) return n; if (!n) return m;
+                let prev = new Array(n + 1), cur = new Array(n + 1);
+                for (let j = 0; j <= n; j++) prev[j] = j;
+                for (let i = 1; i <= m; i++) {
+                    cur[0] = i;
+                    for (let j = 1; j <= n; j++) {
+                        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+                    }
+                    [prev, cur] = [cur, prev];
+                }
+                return prev[n];
+            },
+
+            // Text with dates, times and percentages blanked out, so they aren't mistaken for prices
+            maskNonAmounts(line, keepUnits = false) {
+                const masked = line
+                    .replace(/\d{1,4}\s?[./-]\s?\d{1,2}\s?[./-]\s?\d{2,4}/g, m => ' '.repeat(m.length))
+                    .replace(/\d{1,2}:\d{2}(:\d{2})?/g, m => ' '.repeat(m.length))
+                    .replace(/\d+(?:[.,]\d+)?\s?%/g, m => ' '.repeat(m.length))
+                    .replace(/(?:\+?972[-\s]?|0)\d{1,2}[-\s]?\d{3}[-\s]?\d{4}/g, m => ' '.repeat(m.length));
+                // Weights and volumes (1.235 ק"ג) are quantities, not prices
+                return keepUnits ? masked : masked.replace(/\d+(?:[.,]\d+)?\s*(?:ק"ג|קג|kg|גר'|גרם|גר(?![א-ת])|ליטר|מ"ל|ml)/gi, m => ' '.repeat(m.length));
+            },
+
+            parseAmountToken(tok) {
+                const lastSep = Math.max(tok.lastIndexOf('.'), tok.lastIndexOf(','));
+                let intPart = tok, dec = '';
+                if (lastSep !== -1) {
+                    const after = tok.slice(lastSep + 1);
+                    if (after.length === 1 || after.length === 2) { dec = after; intPart = tok.slice(0, lastSep); }
+                    else if (after.length !== 3) return null;
+                }
+                if (/[.,]/.test(intPart)) {
+                    if (!/^\d{1,3}([.,]\d{3})+$/.test(intPart)) return null;
+                    intPart = intPart.replace(/[.,]/g, '');
+                }
+                if (!/^\d+$/.test(intPart)) return null;
+                if (!dec && intPart.length >= 7) return null; // barcodes, phone numbers
+                const value = parseFloat(intPart + (dec ? '.' + dec.padEnd(2, '0') : ''));
+                if (!(value > 0) || value > 250000) return null;
+                return { value: Math.round(value * 100) / 100, hasDecimals: Boolean(dec) };
+            },
+
+            amountsIn(line) {
+                const masked = this.maskNonAmounts(line);
+                const out = [];
+                const re = /\d[\d.,]*\d|\d/g;
+                let m;
+                while ((m = re.exec(masked))) {
+                    const before = masked[m.index - 1] || '', after = masked[m.index + m[0].length] || '';
+                    if (/[A-Za-z]/.test(before) || /[A-Za-z]/.test(after)) continue; // model numbers like RF65A
+                    const a = this.parseAmountToken(m[0]);
+                    if (a) out.push(a);
+                }
+                return out;
+            },
+
+            letterCount(s) {
+                return (s.match(/[א-תA-Za-z]/g) || []).length;
+            },
+
+            // ----- Total -----
+            findTotal(L) {
+                const RX = this.RX;
+                const cands = new Map();
+                const vats = [], subtotals = [], changes = [], payments = [];
+                const add = (a, score, i, kind) => {
+                    const key = a.value.toFixed(2);
+                    const c = cands.get(key) || { value: a.value, score: 0, lines: new Set(), kinds: new Set(), best: -1, bestScore: -1 };
+                    c.score += score + (a.hasDecimals ? 1 : 0);
+                    c.lines.add(i); c.kinds.add(kind);
+                    if (score > c.bestScore) { c.bestScore = score; c.best = i; }
+                    cands.set(key, c);
+                };
+                const pickAmount = (amts, itemCountLine) => {
+                    let list = amts;
+                    if (itemCountLine) list = list.filter(a => a.hasDecimals || a.value >= 100);
+                    if (!list.length) return null;
+                    const dec = list.filter(a => a.hasDecimals);
+                    const pool = dec.length ? dec : list;
+                    return pool.reduce((m, a) => (a.value > m.value ? a : m), pool[0]);
+                };
+                const neighbourAmounts = (i) => {
+                    for (const j of [i + 1, i - 1]) {
+                        const l = L[j];
+                        if (l && this.letterCount(l.text) <= 3) {
+                            const a = this.amountsIn(l.text);
+                            if (a.length) return a;
+                        }
+                    }
+                    return [];
+                };
+                L.forEach((l, i) => {
+                    const t = l.text;
+                    if (RX.change.test(t)) { this.amountsIn(t).forEach(a => { if (a.hasDecimals) changes.push(a.value); }); return; }
+                    if (RX.discount.test(t) || RX.points.test(t)) return;
+                    let amts = this.amountsIn(t);
+                    let base = 0, kind = '';
+                    if (RX.payable.test(t)) { base = 10; kind = 'payable'; }
+                    else if (RX.totalVat.test(t)) { base = 9; kind = 'total'; }
+                    else if (RX.total.test(t) && !RX.subtotal.test(t)) { base = 7; kind = 'total'; }
+                    else if (RX.subtotal.test(t)) {
+                        const a = pickAmount(amts.length ? amts : neighbourAmounts(i));
+                        if (a) subtotals.push(a.value);
+                        return;
+                    } else if (RX.vat.test(t)) {
+                        (amts.length ? amts : neighbourAmounts(i)).forEach(a => { if (a.hasDecimals) vats.push(a.value); });
+                        return;
+                    } else if (RX.payment.test(t)) { base = 5; kind = 'payment'; }
+                    else if (RX.shekel.test(t)) { base = 2; kind = 'shekel'; }
+                    if (!base) return;
+                    if (!amts.length) { amts = neighbourAmounts(i); base -= 1; }
+                    // Payment and plain "₪" lines often carry card digits or codes: trust only amounts with agorot
+                    if (kind === 'payment' || kind === 'shekel') amts = amts.filter(x => x.hasDecimals);
+                    const a = pickAmount(amts, RX.itemCount.test(t));
+                    if (!a) return;
+                    if (kind === 'payment') payments.push(a.value);
+                    add(a, base + (RX.shekel.test(t) ? 1 : 0) + (i > L.length * 0.4 ? 1 : 0), i, kind);
+                });
+
+                const allDecimals = [];
+                L.forEach(l => { if (!RX.change.test(l.text)) this.amountsIn(l.text).forEach(a => { if (a.hasDecimals) allDecimals.push(a.value); }); });
+                const maxDecimal = allDecimals.length ? Math.max(...allDecimals) : 0;
+                const near = (a, b) => Math.abs(a - b) <= 0.06;
+
+                cands.forEach(c => {
+                    const X = c.value;
+                    if (vats.some(v => near(v, X * 0.18 / 1.18) || near(v, X * 0.17 / 1.17))) c.score += 6;
+                    if (subtotals.some(s => vats.some(v => near(s + v, X)) || near(s * 1.18, X) || near(s * 1.17, X))) c.score += 5;
+                    if (c.kinds.size >= 2 || c.lines.size >= 2) c.score += 3;
+                    if (near(X, maxDecimal) && !c.kinds.has('payment')) c.score += 2;
+                    // Paid 50.00, change 9.83 → the total is 40.17
+                    if (payments.some(p => changes.some(ch => near(p - ch, X)))) c.score += 6;
+                    // A payment line followed by change is the amount handed over, not the total
+                    if (changes.length && c.kinds.size === 1 && c.kinds.has('payment')) c.score -= 4;
+                });
+
+                let best = null;
+                cands.forEach(c => {
+                    if (!best || c.score > best.score || (c.score === best.score && (c.bestScore > best.bestScore || (c.bestScore === best.bestScore && c.value > best.value)))) best = c;
+                });
+                if (best) {
+                    const confidence = best.score >= 15 ? 0.93 : best.score >= 9 ? 0.72 : 0.45;
+                    return { value: best.value, confidence, line: best.best, vats, subtotals };
+                }
+                // Fallback: largest amount with agorot in the lower part of the receipt
+                let fb = null;
+                L.forEach((l, i) => {
+                    if (i < L.length * 0.3 || this.RX.change.test(l.text) || this.RX.discount.test(l.text)) return;
+                    this.amountsIn(l.text).forEach(a => { if (a.hasDecimals && (!fb || a.value > fb.value)) fb = { value: a.value, line: i }; });
+                });
+                return fb ? { value: fb.value, confidence: 0.3, line: fb.line, vats, subtotals } : null;
+            },
+
+            // ----- Dates -----
+            validDate(y, m, d) {
+                if (y < 100) y += 2000;
+                if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+                const dt = new Date(y, m - 1, d);
+                if (dt.getMonth() !== m - 1) return null;
+                return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+            },
+
+            datesIn(line) {
+                const out = [];
+                let m;
+                const dmy = /(^|[^\d])(\d{1,2})\s?[./-]\s?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?!\d)/g;
+                while ((m = dmy.exec(line))) {
+                    let d = +m[2], mo = +m[3];
+                    if (mo > 12 && d <= 12) [d, mo] = [mo, d];
+                    const v = this.validDate(+m[4], mo, d);
+                    if (v) out.push(v);
+                }
+                const ymd = /(^|[^\d])(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?!\d)/g;
+                while ((m = ymd.exec(line))) {
+                    const v = this.validDate(+m[2], +m[3], +m[4]);
+                    if (v) out.push(v);
+                }
+                const heb = /(\d{1,2})\s*(?:ב|ל)?\s*(ינואר|פברואר|מרץ|מרס|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|דצמבר)\s*,?\s*(\d{4})/g;
+                while ((m = heb.exec(line))) {
+                    const v = this.validDate(+m[3], this.MONTHS[m[2]], +m[1]);
+                    if (v) out.push(v);
+                }
+                const en1 = /(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*,?\s*(\d{4}|\d{2})/gi;
+                while ((m = en1.exec(line))) {
+                    const v = this.validDate(+m[3], this.MONTHS[m[2].toLowerCase()], +m[1]);
+                    if (v) out.push(v);
+                }
+                const en2 = /(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2}),?\s*(\d{4})/gi;
+                while ((m = en2.exec(line))) {
+                    const v = this.validDate(+m[3], this.MONTHS[m[1].toLowerCase()], +m[2]);
+                    if (v) out.push(v);
+                }
+                return out;
+            },
+
+            findDates(L, today) {
+                const RX = this.RX;
+                const maxDate = addDays(today, 2);
+                const minDate = addDays(today, -365 * 12);
+                const scores = new Map();
+                let warrantyUntil = null;
+                L.forEach((l, i) => {
+                    const ds = this.datesIn(l.text);
+                    ds.forEach(v => {
+                        if (RX.warrantyUntil.test(l.text) && v > today) { warrantyUntil = { value: v, line: i }; return; }
+                        if (v > maxDate || v < minDate) return;
+                        let s = 3;
+                        if (RX.dateHint.test(l.text)) s += 5;
+                        if (RX.notPurchaseDate.test(l.text)) s -= 7;
+                        if (/\d{1,2}:\d{2}/.test(l.text)) s += 2;
+                        if (i < L.length * 0.45) s += 1;
+                        const c = scores.get(v) || { value: v, score: 0, line: i, hits: 0 };
+                        c.score += s + (c.hits ? 2 : 0); c.hits++;
+                        scores.set(v, c);
+                    });
+                });
+                let best = null;
+                scores.forEach(c => { if (c.score > 0 && (!best || c.score > best.score)) best = c; });
+                return {
+                    purchase: best ? { value: best.value, confidence: best.score >= 8 ? 0.92 : best.score >= 5 ? 0.75 : 0.55, line: best.line } : null,
+                    warrantyUntil
+                };
+            },
+
+            // ----- Store -----
+            findStore(L) {
+                const text = L.map(l => l.text).join('\n');
+                const results = [];
+                const lower = text.toLowerCase();
+
+                // Web addresses are printed in Latin letters and read very reliably
+                const domainRe = /(?:www\.)?([a-z0-9][a-z0-9-]{1,30})\.(?:co\.il|com|org\.il|net|il)\b/g;
+                let m;
+                while ((m = domainRe.exec(lower))) {
+                    const label = m[1];
+                    const hit = this.STORES.find(s => s.domains.includes(label));
+                    if (hit) results.push({ value: hit.name, score: 11, confidence: 0.95, store: hit });
+                    else if (!/^(gmail|walla|hotmail|yahoo|outlook|gov|mail)$/.test(label)) {
+                        results.push({ value: label.length <= 4 ? label.toUpperCase() : label.charAt(0).toUpperCase() + label.slice(1), score: 4, confidence: 0.55 });
+                    }
+                }
+
+                const topCount = Math.max(6, Math.ceil(L.length * 0.5));
+                L.slice(0, topCount).forEach((l, i) => {
+                    const c = this.compact(l.text);
+                    for (const s of this.STORES) {
+                        for (const alias of s.aliases) {
+                            const a = this.compact(alias);
+                            if (a.length < 3) continue;
+                            if (c.includes(a)) {
+                                // Short latin aliases must stand alone (KSP, ACE, BUG)
+                                if (a.length <= 4 && /^[a-z&]+$/.test(a)) {
+                                    const word = new RegExp('(^|[^a-z])' + alias.toLowerCase().replace(/[&]/g, '\\&') + '([^a-z]|$)');
+                                    if (!word.test(l.text.toLowerCase())) continue;
+                                }
+                                results.push({ value: s.name, score: 12 - i * 0.2 + a.length * 0.1, confidence: 0.95, store: s, line: i });
+                            } else if (a.length >= 5) {
+                                // Fuzzy match against whole words (1–3 in a row), tolerating OCR slips
+                                const tol = a.length >= 9 ? 2 : 1;
+                                const words = l.text.split(/\s+/).map(w => this.compact(w)).filter(Boolean);
+                                let hit = false;
+                                for (let k = 0; k < words.length && !hit; k++) {
+                                    let joined = '';
+                                    for (let n = 0; n < 3 && k + n < words.length && !hit; n++) {
+                                        joined += words[k + n];
+                                        if (Math.abs(joined.length - a.length) <= tol && this.levenshtein(joined, a) <= tol) hit = true;
+                                    }
+                                }
+                                if (hit) results.push({ value: s.name, score: 8.5 - i * 0.2, confidence: 0.8, store: s, line: i });
+                            }
+                        }
+                    }
+                });
+
+                // Legal company name: "<name> בע"מ"
+                L.slice(0, topCount).forEach((l, i) => {
+                    const mm = l.text.match(/^(.{2,40}?)\s*(בע"?מ|בעמ|ltd\.?|limited)/i);
+                    if (mm) {
+                        const name = mm[1].replace(/[^א-תA-Za-z0-9&\s.'-]/g, '').trim();
+                        if (this.letterCount(name) >= 2) results.push({ value: name, score: 5 - i * 0.2, confidence: 0.6, line: i });
+                    }
+                });
+
+                // The top lines: brand names are usually first, often printed bigger
+                const heights = L.filter(l => l.bbox).map(l => l.bbox.y1 - l.bbox.y0).sort((a, b) => a - b);
+                const medianH = heights.length ? heights[Math.floor(heights.length / 2)] : 0;
+                L.slice(0, 6).forEach((l, i) => {
+                    const t = l.text.replace(/[^א-תA-Za-z0-9&\s"'.-]/g, ' ').replace(/\s+/g, ' ').trim();
+                    const letters = this.letterCount(t);
+                    if (letters < 2 || t.length > 32 || letters / Math.max(1, t.replace(/\s/g, '').length) < 0.6) return;
+                    if (this.RX.headerNoise.test(l.text) || this.amountsIn(l.text).some(a => a.hasDecimals)) return;
+                    if (l.confidence && l.confidence < 55) return;
+                    let s = 4.5 - i * 0.6;
+                    const h = l.bbox ? l.bbox.y1 - l.bbox.y0 : 0;
+                    if (medianH && h > medianH * 1.3) s += 2;
+                    results.push({ value: t, score: s, confidence: s >= 5 ? 0.6 : 0.45, line: i });
+                });
+
+                if (!results.length) return null;
+                results.sort((a, b) => b.score - a.score);
+                return results[0];
+            },
+
+            // ----- Product -----
+            cleanProductName(t) {
+                return this.maskNonAmounts(t, true)
+                    .replace(/\d[\d.,]*\d|\d/g, m => (m.length >= 5 && !/[.,]/.test(m)) ? ' ' : m) // barcodes
+                    .replace(/מק"?ט[:\s]*\S+/g, ' ')
+                    .replace(/(^|\s)\d+(?:[.,]\d+)?\s*(?:x|X|×|\*)\s*/g, ' ')
+                    .replace(/(?:x|X|×|\*)\s*\d+(?:[.,]\d+)?(?=\s|$)/g, ' ')
+                    .replace(/\d+\s*יח['"]?(ידות)?/g, ' ')
+                    .replace(/(^|\s)\d{1,3}(?:,\d{3})*(?:[.,]\d{1,2})(?=\s|$|₪)/g, ' ')
+                    .replace(/₪|ש"ח|(^|\s)שח(?![א-ת])|\bNIS\b|\bILS\b|[$€£]\s?\d[\d,.]*/gi, ' ')
+                    .replace(/^\s*\d+(?![\d.,])(?!\s*(?:ק"ג|קג|ליטר|אינץ|GB|TB|וואט|מ"מ|ס"מ|"))\s+/, ' ')
+                    // A number after a Hebrew word at the end is a quantity ("חולצה 2"); after a model name it stays ("OLED 55")
+                    .replace(/([א-ת]['"]?)\s+\d+\s*$/, '$1')
+                    .replace(/[|_=~*#<>{}[\]\\]/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .replace(/^[\s.,:;'"-]+|[\s.,:;'"-]+$/g, '')
+                    .trim()
+                    .slice(0, 60);
+            },
+
+            productScore(name) {
+                const up = ' ' + name.toUpperCase() + ' ';
+                let s = 0;
+                Object.values(this.CATEGORY_WORDS).forEach(words => words.forEach(w => { if (up.includes(w.toUpperCase())) s += 2; }));
+                if (/[A-Z]{1,4}[-\s]?\d{2,}[A-Z0-9-]*/.test(name)) s += 1.5; // model number like RF65A967
+                return s;
+            },
+
+            findProduct(L, totalLine) {
+                const RX = this.RX;
+                let end = L.length;
+                for (let i = 0; i < L.length; i++) {
+                    const t = L[i].text;
+                    if ((RX.payable.test(t) || RX.total.test(t) || RX.subtotal.test(t)) && i > 1) { end = i; break; }
+                }
+                if (totalLine != null && totalLine > 1 && totalLine < end) end = totalLine;
+                let start = 0;
+                for (let i = 0; i < end; i++) {
+                    if (RX.headerNoise.test(L[i].text) && i < Math.max(3, end * 0.7)) start = i + 1;
+                }
+                if (start >= end) start = Math.min(2, end);
+
+                const items = [];
+                for (let i = start; i < end; i++) {
+                    const t = L[i].text;
+                    if (RX.discount.test(t) || RX.payment.test(t) || RX.vat.test(t) || RX.points.test(t) || RX.change.test(t)) continue;
+                    let amts = this.amountsIn(t).filter(a => a.hasDecimals || a.value >= 10);
+                    let name = this.cleanProductName(t);
+                    // Name on one line, price alone on the next
+                    if (!amts.length && L[i + 1] && i + 1 < end && this.letterCount(L[i + 1].text) <= 2) {
+                        amts = this.amountsIn(L[i + 1].text).filter(a => a.hasDecimals);
+                    }
+                    if (this.letterCount(name) < 2) continue;
+                    const price = amts.length ? Math.max(...amts.map(a => a.value)) : 0;
+                    items.push({ name, price, line: i, score: this.productScore(name) });
+                }
+                if (items.length) {
+                    const priced = items.filter(it => it.price > 0);
+                    const pool = priced.length ? priced : items;
+                    pool.sort((a, b) => (b.price - a.price) || (b.score - a.score));
+                    const top = pool[0];
+                    let confidence = priced.length ? (priced.length <= 2 ? 0.8 : 0.6) : 0.45;
+                    if (top.score > 0) confidence = Math.min(0.92, confidence + 0.1);
+                    return { value: top.name, confidence, line: top.line, items: pool.slice(0, 8) };
+                }
+                // No clear item rows: look anywhere for a product word or brand
+                let best = null;
+                L.forEach((l, i) => {
+                    if (RX.headerNoise.test(l.text)) return;
+                    const name = this.cleanProductName(l.text);
+                    const s = this.productScore(name);
+                    if (s > 0 && this.letterCount(name) >= 2 && (!best || s > best.score)) best = { value: name, score: s, line: i };
+                });
+                return best ? { value: best.value, confidence: 0.5, line: best.line, items: [] } : null;
+            },
+
+            findCategory(productName, fullText, store) {
+                const scores = {};
+                const up = (s) => ' ' + String(s || '').toUpperCase() + ' ';
+                const p = up(productName), all = up(fullText);
+                Object.entries(this.CATEGORY_WORDS).forEach(([cat, words]) => {
+                    words.forEach(w => {
+                        const W = w.toUpperCase();
+                        if (p.includes(W)) scores[cat] = (scores[cat] || 0) + 5;
+                        else if (all.includes(W)) scores[cat] = (scores[cat] || 0) + 1;
+                    });
+                });
+                if (store && store.category && store.category !== 'other') scores[store.category] = (scores[store.category] || 0) + 2;
+                let best = null;
+                Object.entries(scores).forEach(([cat, s]) => { if (!best || s > best.s) best = { cat, s }; });
+                if (!best) return { value: 'other', confidence: 0.3 };
+                return { value: best.cat, confidence: best.s >= 4 ? 0.85 : 0.6 };
+            },
+
+            // ----- Warranty -----
+            findWarranty(L) {
+                const RX = this.RX;
+                for (let i = 0; i < L.length; i++) {
+                    const t = L[i].text;
+                    if (RX.noWarranty.test(t)) return { hasWarranty: false, months: 0, confidence: 0.85, line: i };
+                }
+                const near = [];
+                L.forEach((l, i) => { if (RX.warranty.test(l.text)) { near.push([l.text, i]); if (L[i + 1]) near.push([L[i + 1].text, i + 1]); } });
+                for (const [t, i] of near) {
+                    let m;
+                    if ((m = t.match(/(\d{1,3})\s*(חודשים|חודש|חוד'|ח'|months?(?![a-z])|mos?(?![a-z]))/i))) {
+                        const n = +m[1]; if (n >= 1 && n <= 120) return { hasWarranty: true, months: n, confidence: 0.9, line: i };
+                    }
+                    if ((m = t.match(/(\d{1,2})\s*(שנים|שנה|שנות|years?|yrs?)/i))) {
+                        const n = +m[1]; if (n >= 1 && n <= 10) return { hasWarranty: true, months: n * 12, confidence: 0.9, line: i };
+                    }
+                    const words = [[/חצי\s*שנה/, 6], [/שנתיים/, 24], [/שלוש\s*שנים|שלושה\s*שנים/, 36], [/ארבע\s*שנים/, 48], [/חמש\s*שנים/, 60], [/(ל)?שנה(\s*אחת)?/, 12]];
+                    for (const [re, months] of words) if (re.test(t)) return { hasWarranty: true, months, confidence: 0.85, line: i };
+                }
+                if (near.length) return { hasWarranty: true, months: 12, confidence: 0.5, line: near[0][1] };
+                return null;
+            },
+
+            // ----- Extras for notes -----
+            isValidIsraeliId(id) {
+                const s = String(id).padStart(9, '0');
+                if (!/^\d{9}$/.test(s) || /^0+$/.test(s)) return false;
+                let sum = 0;
+                for (let i = 0; i < 9; i++) {
+                    let d = Number(s[i]) * ((i % 2) + 1);
+                    if (d > 9) d -= 9;
+                    sum += d;
+                }
+                return sum % 10 === 0;
+            },
+
+            findExtras(L) {
+                const out = {};
+                const text = L.map(l => l.text).join('\n');
+                let m = text.match(/(ח\.?\s?פ\.?|ע\.?\s?מ\.?|עוסק\s*(?:מורשה|פטור)|מס['"]?\s*עוסק|ע"מ|company\s*no|vat\s*(?:no|id))\D{0,8}(\d[\d\s-]{7,11}\d)/i);
+                if (m) {
+                    const digits = m[2].replace(/\D/g, '');
+                    if (digits.length === 9 && this.isValidIsraeliId(digits)) out.businessId = digits;
+                }
+                m = text.match(/(חשבונית(?:\s*מס)?(?:\s*\/?\s*קבלה)?|קבלה|invoice|receipt)\s*(?:מס['"]?|מספר|no\.?|#)?\s*[:.]?\s*(\d{3,12})/i);
+                if (m) out.receiptNumber = m[2];
+                m = text.match(/(S\/?N|serial(?:\s*no)?|מס['"]?\s*סידורי|מספר\s*סידורי|IMEI)\s*[:#.]?\s*([A-Z0-9][A-Z0-9-]{4,24})/i);
+                if (m) out.serialNumber = m[2];
+                if (/יבואן\s*רשמי|official\s*importer/i.test(text)) out.officialImporter = true;
+                return out;
+            },
+
+            // Paper edges and shadows read as junk like "ההההאההה" or "=<=----"
+            isNoiseLine(l) {
+                const t = l.text.replace(/\s/g, '');
+                if (!t) return true;
+                if (/(.)\1{4,}/.test(t)) return true;
+                const meaningful = (t.match(/[א-תA-Za-z0-9]/g) || []).length;
+                if (meaningful / t.length < 0.5) return true;
+                if (l.confidence && l.confidence < 30) return true;
+                return false;
+            },
+
+            parse(rawLines, today = getTodayStr()) {
+                const L = rawLines
+                    .map(l => ({ ...l, text: this.normalize(l.text) }))
+                    .filter(l => l.text.length >= 2 && !this.isNoiseLine(l));
+                const fullText = L.map(l => l.text).join('\n');
+                const fields = {};
+
+                const store = this.findStore(L);
+                if (store) fields.storeName = { value: store.value, confidence: store.confidence, line: store.line };
+
+                const total = this.findTotal(L);
+                if (total) fields.price = { value: total.value, confidence: total.confidence, line: total.line };
+
+                const dates = this.findDates(L, today);
+                if (dates.purchase) fields.purchaseDate = dates.purchase;
+
+                const product = this.findProduct(L, total && total.line);
+                if (product) {
+                    fields.productName = { value: product.value, confidence: product.confidence, line: product.line };
+                    // A single priced item that equals the total confirms both
+                    if (total && product.items.length === 1 && Math.abs(product.items[0].price - total.value) < 0.06) {
+                        fields.productName.confidence = Math.max(fields.productName.confidence, 0.85);
+                        fields.price.confidence = Math.max(fields.price.confidence, 0.85);
+                    }
+                }
+
+                const cat = this.findCategory(product && product.value, fullText, store && store.store);
+                fields.category = { value: cat.value, confidence: cat.confidence };
+
+                const w = this.findWarranty(L);
+                if (w) {
+                    fields.hasWarranty = { value: w.hasWarranty, confidence: w.confidence, line: w.line };
+                    if (w.hasWarranty) fields.warrantyMonths = { value: w.months, confidence: w.confidence, line: w.line };
+                }
+                if (dates.warrantyUntil) fields.expiryDate = { value: dates.warrantyUntil.value, confidence: 0.85, line: dates.warrantyUntil.line };
+
+                const extras = this.findExtras(L);
+                const noteParts = [];
+                if (extras.receiptNumber) noteParts.push(`מס' קבלה: ${extras.receiptNumber}`);
+                if (extras.businessId) noteParts.push(`ח.פ/עוסק: ${extras.businessId}`);
+                if (extras.serialNumber) noteParts.push(`מס' סידורי: ${extras.serialNumber}`);
+                if (extras.officialImporter) noteParts.push('אחריות יבואן רשמי');
+                if (noteParts.length) fields.notes = { value: noteParts.join(' · '), confidence: 0.8 };
+
+                const found = ['storeName', 'productName', 'price', 'purchaseDate'].filter(k => fields[k]).length;
+                return { fields, lines: L, found, vats: total ? total.vats : [] };
+            },
+
+            // Combine several OCR passes: values found by more than one pass win and gain confidence
+            merge(results) {
+                const keys = ['storeName', 'productName', 'price', 'purchaseDate', 'category', 'hasWarranty', 'warrantyMonths', 'expiryDate', 'notes'];
+                const merged = {};
+                keys.forEach(k => {
+                    const groups = new Map();
+                    results.forEach((r, ri) => {
+                        const f = r.fields[k];
+                        if (!f) return;
+                        const id = typeof f.value === 'string' ? this.compact(f.value) : String(f.value);
+                        const g = groups.get(id) || { field: f, sum: 0, passes: new Set(), ri };
+                        g.sum += f.confidence; g.passes.add(ri);
+                        if (f.confidence > g.field.confidence) { g.field = f; g.ri = ri; }
+                        groups.set(id, g);
+                    });
+                    let best = null;
+                    groups.forEach(g => { if (!best || g.sum > best.sum) best = g; });
+                    if (best) {
+                        const conf = best.passes.size >= 2 ? Math.min(0.97, best.field.confidence + 0.12) : best.field.confidence;
+                        merged[k] = { ...best.field, confidence: conf, pass: best.ri };
+                    }
+                });
+                return merged;
+            }
+        };
 
         // Downscale photos to JPEG so a receipt fits in one Firestore document (1MB limit)
         function compressImageDataUrl(dataUrl, maxDim = 1400, quality = 0.75) {
@@ -2442,10 +3551,154 @@
             });
         }
 
-        async function processReceiptImageWithOCR(dataUrl) {
-            dataUrl = await compressImageDataUrl(dataUrl);
-            State.draftReceipt = {
-                imageData: dataUrl,
+        // ---------- Orchestrator: prepare → read (several passes) → understand → verify ----------
+        const ReceiptScanner = {
+            token: 0,
+
+            async analyze(dataUrl, onProgress) {
+                const progress = (p, label) => onProgress && onProgress(p, label);
+                progress(0.03, 'מכין את התמונה: חיתוך, יישור והסרת צללים...');
+                const prep = await ReceiptImage.prepare(dataUrl);
+                if (!ReceiptOCR.available()) {
+                    const err = new Error('ocr-unavailable');
+                    err.quality = prep.quality;
+                    throw err;
+                }
+
+                let pass = 0, orienting = false;
+                const spans = [[0.35, 0.37], [0.72, 0.1], [0.82, 0.06], [0.88, 0.05]];
+                const passLabels = ['קורא את הטקסט בקבלה...', 'קריאה נוספת לאימות הנתונים...', 'בודק אם הקבלה הפוכה...', 'קורא שוב אחרי סיבוב התמונה...'];
+                ReceiptOCR.listener = m => {
+                    if (m.status === 'recognizing text' && orienting) {
+                        progress(0.3 + 0.05 * (m.progress || 0), 'מזהה את כיוון הקבלה...');
+                    } else if (m.status === 'recognizing text') {
+                        const [base, span] = spans[pass] || spans[3];
+                        progress(base + span * (m.progress || 0), passLabels[pass] || passLabels[3]);
+                    } else if (/load|initializ/i.test(m.status || '')) {
+                        progress(0.1 + 0.25 * (m.progress || 0), 'טוען את מנוע זיהוי הטקסט (רק בפעם הראשונה)...');
+                    }
+                };
+
+                try {
+                    progress(0.1, 'טוען את מנוע זיהוי הטקסט...');
+                    await ReceiptOCR.getWorker();
+
+                    // A sideways photo can be turned two ways; a quick test read on a small copy picks the right one
+                    if (prep.steps.rotated90) {
+                        orienting = true;
+                        const small = ReceiptImage.toWorkingCanvas(prep.clean, 1000, 600);
+                        const upright = await ReceiptOCR.read(small, 4);
+                        const turned = await ReceiptOCR.read(ReceiptImage.rotateCanvas(small, 180), 4);
+                        if (turned.confidence > upright.confidence + 5) {
+                            prep.clean = ReceiptImage.rotateCanvas(prep.clean, 180);
+                            prep.binary = ReceiptImage.rotateCanvas(prep.binary, 180);
+                        }
+                        orienting = false;
+                    }
+
+                    const results = [];
+                    const runPass = async (canvas, psm) => {
+                        const ocr = await ReceiptOCR.read(canvas, psm);
+                        const parsed = ReceiptParser.parse(ocr.lines);
+                        const r = { ocr, parsed, canvas };
+                        results.push(r);
+                        return r;
+                    };
+
+                    const a = await runPass(prep.clean, 4);
+                    const strong = a.ocr.confidence >= 72 && a.parsed.fields.price && a.parsed.fields.price.confidence >= 0.7 && a.parsed.fields.purchaseDate;
+                    if (!strong) {
+                        pass = 1;
+                        const b = await runPass(prep.binary, 6);
+                        const bestConf = Math.max(a.ocr.confidence, b.ocr.confidence);
+                        const bestFound = Math.max(a.parsed.found, b.parsed.found);
+                        // Weak reading: the receipt may be upside down – try it flipped and keep the better one
+                        if (bestConf < 75 || bestFound < 2) {
+                            pass = 2;
+                            const flipped = ReceiptImage.rotateCanvas(prep.clean, 180);
+                            const ocr = await ReceiptOCR.read(flipped, 4);
+                            const parsed = ReceiptParser.parse(ocr.lines);
+                            if (ocr.confidence > bestConf + 8 || (parsed.found > bestFound && ocr.confidence >= bestConf - 5)) {
+                                results.length = 0;
+                                results.push({ ocr, parsed, canvas: flipped });
+                                // Second look at the corrected orientation in black & white
+                                pass = 3;
+                                const flippedBinary = ReceiptImage.rotateCanvas(prep.binary, 180);
+                                if (ocr.confidence < 75 || parsed.found < 4) await runPass(flippedBinary, 6);
+                            }
+                        }
+                    }
+
+                    progress(0.93, 'מנתח את הקבלה ומקשר נתונים לשדות...');
+                    const fields = ReceiptParser.merge(results.map(r => r.parsed));
+                    await this.verifyTotal(fields, results).catch(() => {});
+
+                    // Show the pass that holds the most reliable text (length × confidence)
+                    const weight = r => r.ocr.lines.reduce((sum, l) => sum + l.text.length * l.confidence, 0);
+                    const best = results.reduce((m, r) => (weight(r) > weight(m) ? r : m), results[0]);
+                    progress(1, 'הסתיים');
+                    return {
+                        fields,
+                        lines: best.parsed.lines.map(l => ({ text: l.text, confidence: l.confidence })),
+                        confidence: best.ocr.confidence,
+                        quality: prep.quality,
+                        steps: prep.steps,
+                        passes: results.length
+                    };
+                } finally {
+                    ReceiptOCR.listener = null;
+                }
+            },
+
+            // Re-read the digits of the total on their own to catch misread numbers
+            async verifyTotal(fields, results) {
+                const f = fields.price;
+                if (!f || f.line == null) return;
+                const r = results[f.pass || 0];
+                const line = r && r.parsed.lines[f.line];
+                if (!line || !line.words || !line.words.length) return;
+                const digitWords = line.words.filter(w => /\d/.test(w.text) && w.bbox);
+                if (!digitWords.length) return;
+                const target = digitWords.find(w => ReceiptParser.amountsIn(ReceiptParser.normalize(w.text)).some(a => Math.abs(a.value - f.value) < 0.01))
+                    || digitWords.reduce((m, w) => (w.text.length > m.text.length ? w : m), digitWords[0]);
+                const b = target.bbox, c = r.canvas;
+                const padX = Math.round((b.y1 - b.y0) * 0.6), padY = Math.round((b.y1 - b.y0) * 0.35);
+                const x0 = Math.max(0, b.x0 - padX), y0 = Math.max(0, b.y0 - padY);
+                const rect = { x: x0, y: y0, w: Math.min(c.width, b.x1 + padX) - x0, h: Math.min(c.height, b.y1 + padY) - y0 };
+                if (rect.w < 8 || rect.h < 8) return;
+                let crop = ReceiptImage.cropCanvas(c, rect);
+                if (crop.height < 60) {
+                    const k = 60 / crop.height;
+                    const up = document.createElement('canvas');
+                    up.width = Math.round(crop.width * k); up.height = 60;
+                    const ctx = up.getContext('2d');
+                    ctx.imageSmoothingQuality = 'high';
+                    ctx.drawImage(crop, 0, 0, up.width, up.height);
+                    crop = up;
+                }
+                const res = await ReceiptOCR.readDigits(crop);
+                const amts = ReceiptParser.amountsIn(res.text.replace(/\s+/g, ' ')).filter(a => a.hasDecimals);
+                if (!amts.length) return;
+                if (amts.some(a => Math.abs(a.value - f.value) < 0.01)) {
+                    f.confidence = Math.min(0.97, f.confidence + 0.08);
+                    f.verified = true;
+                    return;
+                }
+                const vats = results.flatMap(x => x.parsed.vats || []);
+                const fits = v => vats.some(x => Math.abs(x - v * 0.18 / 1.18) <= 0.06 || Math.abs(x - v * 0.17 / 1.17) <= 0.06);
+                const alt = amts.reduce((m, a) => (a.value > m.value ? a : m), amts[0]);
+                if (fits(alt.value) && !fits(f.value)) {
+                    f.value = alt.value; f.confidence = 0.9; f.verified = true;
+                } else if ((target.confidence || 100) < 60 && res.confidence > 80) {
+                    f.value = alt.value; f.confidence = 0.6;
+                }
+            }
+        };
+
+        // ---------- Layer 4: Screen integration ----------
+        function newDraftReceipt(overrides = {}) {
+            return Object.assign({
+                imageData: null,
                 storeName: '',
                 productName: '',
                 category: 'other',
@@ -2455,133 +3708,337 @@
                 hasWarranty: true,
                 expiryDate: addMonths(getTodayStr(), 12),
                 notes: '',
-                ocrStatus: 'מפענח טקסט מהקבלה (OCR)...',
-                ocrRawText: ''
-            };
+                ocrStatus: '',
+                ocrRawText: '',
+                scan: null,
+                ai: null,
+                touched: {}
+            }, overrides);
+        }
+
+        function updateScanProgress(p, label) {
+            const d = State.draftReceipt;
+            if (!d || !d.scan) return;
+            d.scan.progress = Math.max(d.scan.progress || 0, Math.min(1, p));
+            if (label) d.scan.label = label;
+            const fill = document.getElementById('scan-progress-fill');
+            const lbl = document.getElementById('scan-progress-label');
+            const pct = document.getElementById('scan-progress-pct');
+            if (fill) fill.style.width = Math.round(d.scan.progress * 100) + '%';
+            if (lbl) lbl.textContent = d.scan.label;
+            if (pct) pct.textContent = Math.round(d.scan.progress * 100) + '%';
+        }
+
+        async function processReceiptImageWithOCR(originalDataUrl) {
+            const token = ++ReceiptScanner.token;
+            const stored = await compressImageDataUrl(originalDataUrl);
+            State.editingItem = null;
+            State.draftReceipt = newDraftReceipt({
+                imageData: stored,
+                scan: { active: true, progress: 0.02, label: 'מכין את התמונה...' }
+            });
             State.userScreen = 'confirm-receipt';
             render();
 
-            if (typeof Tesseract === 'undefined') {
-                State.draftReceipt.ocrStatus = 'זיהוי אוטומטי אינו זמין כרגע – הזן פרטים ידנית';
-                render();
-                return;
-            }
-
             try {
-                const processedUrl = await preprocessImageForOCR(dataUrl);
-                const { data } = await Tesseract.recognize(processedUrl, 'heb+eng', {
-                    logger: () => {}
+                const result = await ReceiptScanner.analyze(originalDataUrl, (p, label) => {
+                    if (token === ReceiptScanner.token) updateScanProgress(p, label);
                 });
-                const rawText = (data && data.text ? data.text : '').trim();
-                State.draftReceipt.ocrRawText = rawText;
-
-                if (!rawText || rawText.length < 5) {
-                    State.draftReceipt.ocrStatus = 'לא זוהה טקסט ברור – נא להשלים את הפרטים ידנית';
-                } else {
-                    const parsed = parseReceiptOCRText(rawText);
-                    let foundCount = 0;
-                    if (parsed.storeName) { State.draftReceipt.storeName = parsed.storeName; foundCount++; }
-                    if (parsed.price) { State.draftReceipt.price = parsed.price; foundCount++; }
-                    if (parsed.purchaseDate) {
-                        State.draftReceipt.purchaseDate = parsed.purchaseDate;
-                        State.draftReceipt.expiryDate = addMonths(parsed.purchaseDate, State.draftReceipt.warrantyMonths);
-                        foundCount++;
-                    }
-                    State.draftReceipt.ocrStatus = foundCount > 0
-                        ? `זוהו ${foundCount} שדות מהקבלה – בדוק והשלם במידת הצורך`
-                        : 'הטקסט נסרק אך לא נמצאו שדות ודאיים – נא להשלים ידנית';
-                }
-            } catch (e) {
-                State.draftReceipt.ocrStatus = 'שגיאה בקריאת הטקסט – ניתן להזין את הפרטים ידנית';
+                if (token !== ReceiptScanner.token || !State.draftReceipt) return;
+                applyReceiptAnalysis(result);
+            } catch (err) {
+                if (token !== ReceiptScanner.token || !State.draftReceipt) return;
+                State.draftReceipt.ai = err && err.quality ? { fields: {}, lines: [], quality: err.quality, confidence: 0 } : null;
+                State.draftReceipt.ocrStatus = err && err.message === 'ocr-unavailable'
+                    ? 'מנוע זיהוי הטקסט לא נטען (בדוק חיבור לאינטרנט) – אפשר להזין את הפרטים ידנית'
+                    : 'לא הצלחנו לקרוא את הקבלה – אפשר לצלם שוב או להזין ידנית';
             }
+            if (token !== ReceiptScanner.token || !State.draftReceipt) return;
+            State.draftReceipt.scan = null;
             render();
+        }
+
+        function applyReceiptAnalysis(result) {
+            const d = State.draftReceipt;
+            const f = result.fields;
+            d.ai = {
+                fields: {},
+                lines: result.lines,
+                quality: result.quality,
+                confidence: result.confidence,
+                passes: result.passes
+            };
+            d.ocrRawText = result.lines.map(l => l.text).join('\n');
+            const set = (key, value, conf) => {
+                d.ai.fields[key] = conf;
+                if (!d.touched[key]) d[key] = value;
+            };
+            if (f.storeName) set('storeName', f.storeName.value, f.storeName.confidence);
+            if (f.productName) set('productName', f.productName.value, f.productName.confidence);
+            if (f.price) set('price', String(f.price.value), f.price.confidence);
+            if (f.category && f.category.value !== 'other') set('category', f.category.value, f.category.confidence);
+            if (f.purchaseDate) set('purchaseDate', f.purchaseDate.value, f.purchaseDate.confidence);
+            if (f.hasWarranty) set('hasWarranty', f.hasWarranty.value, f.hasWarranty.confidence);
+            if (f.warrantyMonths) set('warrantyMonths', f.warrantyMonths.value, f.warrantyMonths.confidence);
+
+            if (f.expiryDate && !d.touched.expiryDate) {
+                d.expiryDate = f.expiryDate.value;
+                d.ai.fields.expiryDate = f.expiryDate.confidence;
+                if (!f.warrantyMonths && !d.touched.warrantyMonths && d.purchaseDate) {
+                    const [y1, m1] = d.purchaseDate.split('-').map(Number);
+                    const [y2, m2] = d.expiryDate.split('-').map(Number);
+                    const months = (y2 - y1) * 12 + (m2 - m1);
+                    if (months >= 1 && months <= 120) { d.warrantyMonths = months; d.ai.fields.warrantyMonths = 0.8; }
+                }
+            } else if (!d.touched.expiryDate && d.purchaseDate) {
+                d.expiryDate = addMonths(d.purchaseDate, Number(d.warrantyMonths) || 12);
+            }
+
+            if (f.notes && !d.touched.notes) {
+                d.notes = d.notes ? `${d.notes} · ${f.notes.value}` : f.notes.value;
+                d.ai.fields.notes = f.notes.confidence;
+            }
+
+            const main = ['storeName', 'productName', 'price', 'purchaseDate'];
+            const found = main.filter(k => f[k]).length;
+            d.ocrStatus = found === 0
+                ? (result.lines.length ? 'הטקסט נקרא, אבל לא זוהו בו שדות ודאיים – אפשר לשייך שורות לשדות מתוך הטקסט שזוהה' : 'לא זוהה טקסט ברור בתמונה – נסה לצלם שוב באור טוב')
+                : `זוהו ${found} מתוך 4 שדות עיקריים – בדוק את הסימונים לפני השמירה`;
+        }
+
+        function markDraftTouched(key) {
+            const d = State.draftReceipt;
+            if (d && d.touched) d.touched[key] = true;
+        }
+
+        // Small chip next to a field label that shows how sure the engine is
+        function receiptFieldBadge(key) {
+            const d = State.draftReceipt;
+            if (!d || !d.ai || d.touched[key]) return '';
+            const conf = d.ai.fields[key];
+            if (conf === undefined) {
+                return ['storeName', 'productName', 'price', 'purchaseDate'].includes(key)
+                    ? '<span class="mr-1.5 px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10px] font-bold">לא זוהה</span>'
+                    : '';
+            }
+            if (conf >= 0.8) return '<span class="mr-1.5 px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold">✓ זוהה</span>';
+            if (conf >= 0.55) return '<span class="mr-1.5 px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 text-[10px] font-bold">זוהה · כדאי לבדוק</span>';
+            return '<span class="mr-1.5 px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-700 text-[10px] font-bold">לא בטוח · בדוק</span>';
+        }
+
+        function receiptFieldClass(key) {
+            const d = State.draftReceipt;
+            const base = 'w-full p-3 rounded-xl text-sm focus:outline-none focus:border-brand border ';
+            if (!d || !d.ai || d.touched[key] || d.ai.fields[key] === undefined) return base + 'bg-slate-50 border-slate-200';
+            const conf = d.ai.fields[key];
+            if (conf >= 0.8) return base + 'bg-emerald-50/40 border-emerald-200';
+            if (conf >= 0.55) return base + 'bg-blue-50/40 border-blue-200';
+            return base + 'bg-amber-50/50 border-amber-300';
+        }
+
+        // Tap a line of recognized text to put it into a field
+        function openAssignReceiptLine(index) {
+            const d = State.draftReceipt;
+            const line = d && d.ai && d.ai.lines[index];
+            if (!line) return;
+            const norm = ReceiptParser.normalize(line.text);
+            const amounts = ReceiptParser.amountsIn(norm);
+            const amount = amounts.length ? (amounts.filter(a => a.hasDecimals)[0] || amounts[amounts.length - 1]).value : null;
+            const date = ReceiptParser.datesIn(norm)[0] || null;
+            const opt = (key, label, sub, enabled = true) => `
+                <button ${enabled ? `onclick="assignReceiptLine(${index}, '${key}')"` : 'disabled'} class="w-full flex items-center justify-between p-3.5 rounded-2xl border text-right transition ${enabled ? 'bg-white border-slate-200 hover:border-brand active:scale-[0.99]' : 'bg-slate-50 border-slate-100 opacity-50'}">
+                    <span class="text-sm font-bold text-slate-800">${label}</span>
+                    <span class="text-xs text-slate-500 truncate max-w-[55%]" dir="auto">${escapeHtml(sub)}</span>
+                </button>`;
+            openModal(`
+                <div class="space-y-3">
+                    <div class="flex items-center justify-between">
+                        <h3 class="text-lg font-bold text-slate-900">לאיזה שדה שייכת השורה?</h3>
+                        <button onclick="closeModal()" aria-label="סגירה" class="p-2 rounded-full hover:bg-slate-100 text-slate-500"><i data-lucide="x" class="w-5 h-5"></i></button>
+                    </div>
+                    <div class="p-3 rounded-2xl bg-slate-50 text-sm font-semibold text-slate-800 break-words" dir="auto">${escapeHtml(line.text)}</div>
+                    ${opt('storeName', 'שם בית העסק', ReceiptParser.cleanProductName(norm) || norm)}
+                    ${opt('productName', 'שם המוצר', ReceiptParser.cleanProductName(norm) || norm)}
+                    ${opt('price', 'מחיר', amount !== null ? `₪${amount}` : 'לא נמצא מספר בשורה', amount !== null)}
+                    ${opt('purchaseDate', 'תאריך רכישה', date ? formatDateIL(date) : 'לא נמצא תאריך בשורה', Boolean(date))}
+                    ${opt('notes', 'הוספה להערות', norm)}
+                </div>
+            `);
+        }
+
+        function assignReceiptLine(index, key) {
+            const d = State.draftReceipt;
+            const line = d && d.ai && d.ai.lines[index];
+            if (!line) return;
+            const norm = ReceiptParser.normalize(line.text);
+            if (key === 'price') {
+                const amounts = ReceiptParser.amountsIn(norm);
+                const a = amounts.filter(x => x.hasDecimals)[0] || amounts[amounts.length - 1];
+                if (a) d.price = String(a.value);
+            } else if (key === 'purchaseDate') {
+                const date = ReceiptParser.datesIn(norm)[0];
+                if (date) {
+                    d.purchaseDate = date;
+                    if (!d.touched.expiryDate) d.expiryDate = addMonths(date, Number(d.warrantyMonths) || 12);
+                }
+            } else if (key === 'notes') {
+                d.notes = d.notes ? `${d.notes} · ${norm}` : norm;
+            } else {
+                d[key] = cleanUserText(ReceiptParser.cleanProductName(norm) || norm);
+            }
+            d.touched[key] = true;
+            closeModal();
+            render();
+            showToast('השורה שויכה לשדה');
+        }
+
+        function retakeReceiptPhoto() {
+            ReceiptScanner.token++;
+            startReceiptScan();
         }
 
         // --- Screen 5: Confirm Receipt Details ---
         function renderConfirmReceiptScreen() {
-            const d = State.draftReceipt || {
-                imageData: null, storeName: '', productName: '', category: 'other',
-                price: '', purchaseDate: getTodayStr(), warrantyMonths: 12,
-                hasWarranty: true, expiryDate: addMonths(getTodayStr(), 12), notes: '', ocrStatus: '', ocrRawText: ''
-            };
+            if (!State.draftReceipt) State.draftReceipt = newDraftReceipt();
+            const d = State.draftReceipt;
+            if (!d.touched) d.touched = {};
+            const scanning = Boolean(d.scan && d.scan.active);
+            const ai = d.ai;
+            const isEdit = Boolean(State.editingItem);
+            const v = (x) => escapeHtml(x);
+            const label = (key, text) => `<label class="flex items-center flex-wrap gap-y-1 text-xs font-bold text-slate-700 mb-1">${text}${receiptFieldBadge(key)}</label>`;
+
+            const qualityWarnings = ai && ai.quality ? [
+                ai.quality.blurry ? 'התמונה נראית מטושטשת' : '',
+                ai.quality.dark ? 'התמונה חשוכה' : ''
+            ].filter(Boolean) : [];
 
             return wrapInMobileShell(`
                 <div class="flex-1 flex flex-col w-full pb-8 fade-in">
                     <header class="pt-4 pb-3 px-4 flex items-center justify-between sticky top-0 bg-[#EAF6FF]/95 backdrop-blur-md z-20">
-                        <button onclick="navigateUser('archive')" class="w-10 h-10 rounded-full bg-white shadow-card flex items-center justify-center text-slate-700">
+                        <button onclick="ReceiptScanner.token++; navigateUser('archive')" aria-label="חזרה" class="w-10 h-10 rounded-full bg-white shadow-card flex items-center justify-center text-slate-700">
                             <i data-lucide="arrow-right" class="w-5 h-5"></i>
                         </button>
-                        <h1 class="text-lg font-extrabold text-slate-900">אישור פרטים</h1>
+                        <h1 class="text-lg font-extrabold text-slate-900">${isEdit ? 'עריכת פריט' : 'אישור פרטים'}</h1>
                         <div class="w-10"></div>
                     </header>
 
                     <div class="px-4 space-y-4">
                         ${d.imageData ? `
                             <div class="bg-white rounded-3xl p-3 shadow-card border border-white">
-                                <img src="${d.imageData}" alt="תצוגת קבלה" class="w-full max-h-48 object-contain rounded-2xl bg-slate-50">
+                                <div class="${scanning ? 'receipt-scanning' : ''} rounded-2xl">
+                                    <img src="${d.imageData}" alt="תצוגת קבלה" onclick="openImageZoomModal(this.src)" class="w-full max-h-52 object-contain rounded-2xl bg-slate-50 cursor-zoom-in">
+                                </div>
+                                ${!isEdit && !scanning ? `
+                                    <button type="button" onclick="retakeReceiptPhoto()" class="mt-2.5 w-full py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold flex items-center justify-center gap-1.5">
+                                        <i data-lucide="camera" class="w-4 h-4"></i>
+                                        צילום מחדש
+                                    </button>` : ''}
                             </div>
                         ` : ''}
 
-                        ${d.ocrStatus ? `
-                            <div class="bg-white rounded-2xl px-3.5 py-2.5 text-xs font-medium text-slate-600 flex items-center gap-2 border border-blue-100">
-                                <i data-lucide="scan-text" class="w-4 h-4 text-brand shrink-0"></i>
-                                <span>${d.ocrStatus}</span>
+                        ${scanning ? `
+                            <div class="bg-white rounded-3xl p-4 shadow-card border border-blue-100" role="status" aria-live="polite">
+                                <div class="flex items-center justify-between gap-3 mb-2.5">
+                                    <div class="flex items-center gap-2 min-w-0">
+                                        <div class="w-5 h-5 shrink-0 rounded-full border-[3px] border-brand/20 border-t-brand animate-spin"></div>
+                                        <span id="scan-progress-label" class="text-xs font-bold text-slate-700 truncate">${v(d.scan.label)}</span>
+                                    </div>
+                                    <span id="scan-progress-pct" class="text-xs font-extrabold text-brand shrink-0">${Math.round((d.scan.progress || 0) * 100)}%</span>
+                                </div>
+                                <div class="h-2 rounded-full bg-slate-100 overflow-hidden">
+                                    <div id="scan-progress-fill" class="h-full rounded-full bg-gradient-to-l from-brand to-sky-400 transition-all duration-300" style="width: ${Math.round((d.scan.progress || 0) * 100)}%"></div>
+                                </div>
+                                <p class="text-[11px] text-slate-400 mt-2">אפשר כבר להתחיל למלא – שדות שתמלא לא יידרסו</p>
+                            </div>
+                        ` : d.ocrStatus ? `
+                            <div class="bg-white rounded-2xl px-3.5 py-3 text-xs font-medium text-slate-600 border ${ai ? 'border-blue-100' : 'border-slate-100'} space-y-1.5">
+                                <div class="flex items-start gap-2">
+                                    <i data-lucide="${ai ? 'sparkles' : 'scan-text'}" class="w-4 h-4 text-brand shrink-0 mt-px"></i>
+                                    <span>${v(d.ocrStatus)}</span>
+                                </div>
+                                ${qualityWarnings.length ? `
+                                    <div class="flex items-start gap-2 text-amber-700">
+                                        <i data-lucide="alert-triangle" class="w-4 h-4 shrink-0 mt-px"></i>
+                                        <span>${qualityWarnings.join(' · ')} – לתוצאה טובה יותר אפשר לצלם שוב באור טוב ועם יד יציבה</span>
+                                    </div>` : ''}
                             </div>
                         ` : ''}
 
                         <form onsubmit="saveConfirmedReceipt(event)" class="bg-white rounded-3xl p-4 sm:p-5 shadow-card border border-white space-y-3.5">
                             <div>
-                                <label class="block text-xs font-bold text-slate-700 mb-1">שם בית העסק *</label>
-                                <input id="rc-store" type="text" required value="${d.storeName}" oninput="State.draftReceipt.storeName = this.value" placeholder="לדוגמה: שקם אלקטריק" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-brand">
+                                ${label('storeName', 'שם בית העסק *')}
+                                <input id="rc-store" type="text" required value="${v(d.storeName)}" data-focus-key="rc-store" oninput="State.draftReceipt.storeName = this.value; markDraftTouched('storeName')" placeholder="לדוגמה: שקם אלקטריק" class="${receiptFieldClass('storeName')}">
                             </div>
                             <div>
-                                <label class="block text-xs font-bold text-slate-700 mb-1">שם המוצר *</label>
-                                <input id="rc-product" type="text" required value="${d.productName}" oninput="State.draftReceipt.productName = this.value" placeholder="לדוגמה: מקרר סמסונג" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-brand">
+                                ${label('productName', 'שם המוצר *')}
+                                <input id="rc-product" type="text" required value="${v(d.productName)}" data-focus-key="rc-product" oninput="State.draftReceipt.productName = this.value; markDraftTouched('productName')" placeholder="לדוגמה: מקרר סמסונג" class="${receiptFieldClass('productName')}">
                             </div>
                             <div class="grid grid-cols-2 gap-3">
                                 <div>
-                                    <label class="block text-xs font-bold text-slate-700 mb-1">קטגוריה</label>
-                                    <select id="rc-cat" onchange="State.draftReceipt.category = this.value" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                    ${label('category', 'קטגוריה')}
+                                    <select id="rc-cat" onchange="State.draftReceipt.category = this.value; markDraftTouched('category')" class="${receiptFieldClass('category')}">
                                         ${DEFAULT_CATEGORIES.map(c => `<option value="${c.id}" ${d.category === c.id ? 'selected' : ''}>${c.name}</option>`).join('')}
                                     </select>
                                 </div>
                                 <div>
-                                    <label class="block text-xs font-bold text-slate-700 mb-1">מחיר (₪)</label>
-                                    <input id="rc-price" type="number" step="0.01" min="0" value="${d.price}" oninput="State.draftReceipt.price = this.value" placeholder="0" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-brand">
+                                    ${label('price', 'מחיר (₪)')}
+                                    <input id="rc-price" type="number" inputmode="decimal" step="0.01" min="0" value="${v(d.price)}" data-focus-key="rc-price" oninput="State.draftReceipt.price = this.value; markDraftTouched('price')" placeholder="0" class="${receiptFieldClass('price')}">
                                 </div>
                             </div>
                             <div>
-                                <label class="block text-xs font-bold text-slate-700 mb-1">תאריך רכישה *</label>
-                                <input id="rc-date" type="date" required value="${d.purchaseDate}" onchange="updateDraftExpiryFromPurchase(this.value)" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                ${label('purchaseDate', 'תאריך רכישה *')}
+                                <input id="rc-date" type="date" required value="${v(d.purchaseDate)}" onchange="markDraftTouched('purchaseDate'); updateDraftExpiryFromPurchase(this.value)" class="${receiptFieldClass('purchaseDate')}">
                             </div>
 
                             <label class="flex items-center gap-2.5 pt-1 cursor-pointer">
-                                <input type="checkbox" ${d.hasWarranty ? 'checked' : ''} onchange="State.draftReceipt.hasWarranty = this.checked; render();" class="w-4 h-4 accent-brand">
+                                <input type="checkbox" ${d.hasWarranty ? 'checked' : ''} onchange="State.draftReceipt.hasWarranty = this.checked; markDraftTouched('hasWarranty'); render();" class="w-4 h-4 accent-brand">
                                 <span class="text-sm font-semibold text-slate-800">למוצר זה יש תעודת אחריות</span>
+                                ${receiptFieldBadge('hasWarranty')}
                             </label>
 
                             ${d.hasWarranty ? `
                                 <div class="grid grid-cols-2 gap-3 pt-1">
                                     <div>
-                                        <label class="block text-xs font-bold text-slate-700 mb-1">תקופת אחריות (חודשים)</label>
-                                        <input id="rc-months" type="number" min="1" max="120" value="${d.warrantyMonths}" onchange="updateDraftExpiryFromMonths(this.value)" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                        ${label('warrantyMonths', 'אחריות (חודשים)')}
+                                        <input id="rc-months" type="number" inputmode="numeric" min="1" max="120" value="${v(d.warrantyMonths)}" onchange="markDraftTouched('warrantyMonths'); updateDraftExpiryFromMonths(this.value)" class="${receiptFieldClass('warrantyMonths')}">
                                     </div>
                                     <div>
-                                        <label class="block text-xs font-bold text-slate-700 mb-1">תאריך תפוגה</label>
-                                        <input id="rc-expiry" type="date" value="${d.expiryDate}" onchange="State.draftReceipt.expiryDate = this.value" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                        ${label('expiryDate', 'תאריך תפוגה')}
+                                        <input id="rc-expiry" type="date" value="${v(d.expiryDate)}" onchange="State.draftReceipt.expiryDate = this.value; markDraftTouched('expiryDate')" class="${receiptFieldClass('expiryDate')}">
                                     </div>
                                 </div>
                             ` : ''}
 
                             <div>
-                                <label class="block text-xs font-bold text-slate-700 mb-1">הערות אישיות</label>
-                                <textarea id="rc-notes" rows="2" oninput="State.draftReceipt.notes = this.value" placeholder="מספר סידורי, יבואן..." class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-brand">${d.notes || ''}</textarea>
+                                ${label('notes', 'הערות אישיות')}
+                                <textarea id="rc-notes" rows="2" data-focus-key="rc-notes" oninput="State.draftReceipt.notes = this.value; markDraftTouched('notes')" placeholder="מספר סידורי, יבואן..." class="${receiptFieldClass('notes')}">${v(d.notes || '')}</textarea>
                             </div>
 
                             <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-sm shadow-soft transition mt-2">
-                                שמור וסנכרן ליומן
+                                ${isEdit ? 'שמור שינויים' : 'שמור וסנכרן ליומן'}
                             </button>
                         </form>
+
+                        ${ai && ai.lines && ai.lines.length ? `
+                            <details class="bg-white rounded-3xl shadow-card border border-white overflow-hidden group">
+                                <summary class="list-none cursor-pointer p-4 flex items-center justify-between gap-2">
+                                    <span class="flex items-center gap-2 text-sm font-bold text-slate-800">
+                                        <i data-lucide="text-select" class="w-4 h-4 text-brand"></i>
+                                        הטקסט שזוהה בקבלה (${ai.lines.length} שורות)
+                                    </span>
+                                    <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400 transition group-open:rotate-180"></i>
+                                </summary>
+                                <div class="px-4 pb-4">
+                                    <p class="text-[11px] text-slate-500 mb-2.5">שדה חסר או שגוי? לחץ על השורה הנכונה ובחר לאיזה שדה היא שייכת.</p>
+                                    <div class="space-y-1.5 max-h-72 overflow-y-auto">
+                                        ${ai.lines.map((l, i) => `
+                                            <button type="button" onclick="openAssignReceiptLine(${i})" dir="auto" class="w-full text-start px-3 py-2 rounded-xl text-xs border transition break-words ${l.confidence && l.confidence < 60 ? 'bg-slate-50 border-slate-100 text-slate-400' : 'bg-slate-50 border-slate-100 text-slate-700 hover:border-brand'}">${v(l.text)}</button>
+                                        `).join('')}
+                                    </div>
+                                </div>
+                            </details>
+                        ` : ''}
                     </div>
                 </div>
             `);
@@ -2616,15 +4073,15 @@
             const itemObj = {
                 id: isEdit ? State.editingItem.id : 'itm_' + Date.now(),
                 userId: user.id,
-                productName: d.productName.trim(),
-                storeName: d.storeName.trim(),
+                productName: cleanUserText(d.productName),
+                storeName: cleanUserText(d.storeName),
                 category: d.category,
                 price: Number(d.price) || 0,
                 purchaseDate: d.purchaseDate,
                 warrantyMonths: d.hasWarranty ? (Number(d.warrantyMonths) || 12) : 0,
                 expiryDate: d.hasWarranty ? d.expiryDate : null,
                 hasWarranty: Boolean(d.hasWarranty),
-                notes: d.notes || '',
+                notes: cleanUserText(d.notes || ''),
                 receiptImage: d.imageData || generateMockReceiptSVG(d.storeName, d.productName, d.price || '0', d.purchaseDate),
                 calendarExported: Boolean(d.hasWarranty),
                 createdAt: isEdit ? State.editingItem.createdAt : getTodayStr()
@@ -2731,7 +4188,8 @@
             const item = DB.data.items.find(i => i.id === itemId);
             if (!item) return;
             State.editingItem = item;
-            State.draftReceipt = {
+            ReceiptScanner.token++;
+            State.draftReceipt = newDraftReceipt({
                 imageData: item.receiptImage,
                 storeName: item.storeName,
                 productName: item.productName,
@@ -2742,9 +4200,8 @@
                 hasWarranty: item.hasWarranty,
                 expiryDate: item.expiryDate || addMonths(item.purchaseDate, 12),
                 notes: item.notes || '',
-                ocrStatus: 'מצב עריכה',
-                ocrRawText: ''
-            };
+                ocrStatus: 'מצב עריכה'
+            });
             State.userScreen = 'confirm-receipt';
             render();
         }
