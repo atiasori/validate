@@ -1627,6 +1627,963 @@
             `;
         }
 
+        /**
+         * ============================================================================
+         * 6B. USER NAVIGATION, CAMERA SCAN, SMART OCR & DETAILS SCREENS
+         * ============================================================================
+         */
+        let activeCameraStream = null;
+        let activeCharts = [];
+
+        function destroyActiveCharts() {
+            activeCharts.forEach(c => {
+                try { c.destroy(); } catch (e) {}
+            });
+            activeCharts = [];
+        }
+
+        function stopCameraStream() {
+            if (activeCameraStream) {
+                activeCameraStream.getTracks().forEach(t => t.stop());
+                activeCameraStream = null;
+            }
+        }
+
+        function navigateUser(screen) {
+            if (screen !== 'scan') stopCameraStream();
+            State.userScreen = screen;
+            render();
+        }
+
+        // --- Screen 4: Receipt Camera Scan ---
+        function startReceiptScan() {
+            State.editingItem = null;
+            State.draftReceipt = {
+                imageData: null,
+                storeName: '',
+                productName: '',
+                category: 'other',
+                price: '',
+                purchaseDate: getTodayStr(),
+                warrantyMonths: 12,
+                hasWarranty: true,
+                expiryDate: addMonths(getTodayStr(), 12),
+                notes: '',
+                ocrStatus: '',
+                ocrRawText: ''
+            };
+            State.userScreen = 'scan';
+            render();
+            setTimeout(initCameraFeed, 80);
+        }
+
+        async function initCameraFeed() {
+            const video = document.getElementById('camera-video');
+            const fallbackEl = document.getElementById('camera-fallback');
+            if (!video) return;
+
+            stopCameraStream();
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                if (fallbackEl) fallbackEl.classList.remove('hidden');
+                return;
+            }
+
+            try {
+                activeCameraStream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+                    audio: false
+                });
+                video.srcObject = activeCameraStream;
+                video.classList.remove('hidden');
+                if (fallbackEl) fallbackEl.classList.add('hidden');
+            } catch (err) {
+                if (fallbackEl) fallbackEl.classList.remove('hidden');
+            }
+        }
+
+        function renderReceiptScanScreen() {
+            return wrapInMobileShell(`
+                <div class="flex-1 flex flex-col bg-slate-950 text-white relative overflow-hidden">
+                    <!-- Top Bar -->
+                    <div class="absolute top-0 left-0 right-0 z-20 p-4 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent">
+                        <button onclick="navigateUser('archive')" class="w-10 h-10 rounded-full bg-white/15 backdrop-blur-md flex items-center justify-center text-white">
+                            <i data-lucide="x" class="w-5 h-5"></i>
+                        </button>
+                        <span class="text-sm font-bold">סריקת קבלה</span>
+                        <button onclick="openManualReceiptEntry()" class="px-3 py-1.5 rounded-full bg-white/15 backdrop-blur-md text-xs font-semibold">
+                            הזנה ידנית
+                        </button>
+                    </div>
+
+                    <!-- Camera Viewport -->
+                    <div class="flex-1 relative flex items-center justify-center bg-slate-900">
+                        <video id="camera-video" autoplay playsinline muted class="w-full h-full object-cover hidden"></video>
+
+                        <!-- Fallback when camera unavailable -->
+                        <div id="camera-fallback" class="hidden absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-slate-900">
+                            <div class="w-16 h-16 rounded-2xl bg-white/10 flex items-center justify-center mb-3">
+                                <i data-lucide="camera-off" class="w-8 h-8 text-blue-300"></i>
+                            </div>
+                            <p class="text-sm font-bold mb-1">המצלמה אינה זמינה בדפדפן זה</p>
+                            <p class="text-xs text-slate-400 mb-4">ניתן להעלות תמונת קבלה מהגלריה או להזין פרטים ידנית.</p>
+                            <label class="px-5 py-2.5 rounded-2xl bg-brand text-white text-sm font-bold cursor-pointer">
+                                בחירת תמונה מהגלריה
+                                <input type="file" accept="image/*" class="hidden" onchange="handleReceiptFileUpload(event)">
+                            </label>
+                        </div>
+
+                        <!-- Scan Frame Overlay -->
+                        <div class="pointer-events-none relative w-[78%] aspect-[3/4] max-h-[65%] z-10">
+                            <div class="scan-corner scan-tl"></div>
+                            <div class="scan-corner scan-tr"></div>
+                            <div class="scan-corner scan-bl"></div>
+                            <div class="scan-corner scan-br"></div>
+                        </div>
+                        <p class="pointer-events-none absolute bottom-28 text-xs font-medium bg-black/50 backdrop-blur-sm px-3.5 py-1.5 rounded-full z-10">
+                            מקם את הקבלה בתוך המסגרת
+                        </p>
+                    </div>
+
+                    <!-- Bottom Controls -->
+                    <div class="p-5 pb-7 bg-slate-950 flex items-center justify-around z-20">
+                        <label class="w-12 h-12 rounded-2xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer transition" title="העלאה מהגלריה">
+                            <i data-lucide="image" class="w-5 h-5"></i>
+                            <input type="file" accept="image/*" class="hidden" onchange="handleReceiptFileUpload(event)">
+                        </label>
+
+                        <button onclick="captureReceiptFromCamera()" aria-label="צלם קבלה" class="w-18 h-18 w-[72px] h-[72px] rounded-full border-4 border-white p-1 flex items-center justify-center active:scale-95 transition">
+                            <span class="w-full h-full rounded-full bg-white block"></span>
+                        </button>
+
+                        <button onclick="openManualReceiptEntry()" class="w-12 h-12 rounded-2xl bg-white/10 hover:bg-white/20 flex items-center justify-center transition" title="הזנה ידנית">
+                            <i data-lucide="edit-3" class="w-5 h-5"></i>
+                        </button>
+                    </div>
+                </div>
+            `, 'bg-slate-950');
+        }
+
+        function captureReceiptFromCamera() {
+            const video = document.getElementById('camera-video');
+            if (!video || !activeCameraStream || video.videoWidth === 0) {
+                showToast('המצלמה לא פעילה. העלה תמונה מהגלריה או הזן ידנית.', 'warning');
+                return;
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+            stopCameraStream();
+            processReceiptImageWithOCR(dataUrl);
+        }
+
+        function handleReceiptFileUpload(event) {
+            const file = event.target.files?.[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                stopCameraStream();
+                processReceiptImageWithOCR(reader.result);
+            };
+            reader.readAsDataURL(file);
+        }
+
+        function openManualReceiptEntry() {
+            stopCameraStream();
+            State.draftReceipt = {
+                imageData: null,
+                storeName: '',
+                productName: '',
+                category: 'other',
+                price: '',
+                purchaseDate: getTodayStr(),
+                warrantyMonths: 12,
+                hasWarranty: true,
+                expiryDate: addMonths(getTodayStr(), 12),
+                notes: '',
+                ocrStatus: 'הזנה ידנית',
+                ocrRawText: ''
+            };
+            State.userScreen = 'confirm-receipt';
+            render();
+        }
+
+        // Preprocess image on Canvas (grayscale + contrast boost) for better OCR accuracy
+        function preprocessImageForOCR(dataUrl) {
+            return new Promise((resolve) => {
+                const img = new Image();
+                img.onload = () => {
+                    const maxW = 1400;
+                    const scale = img.width > maxW ? maxW / img.width : 1;
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.round(img.width * scale);
+                    canvas.height = Math.round(img.height * scale);
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+                    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const d = imgData.data;
+                    const contrast = 1.45;
+                    for (let i = 0; i < d.length; i += 4) {
+                        const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+                        let enhanced = (gray - 128) * contrast + 128;
+                        enhanced = Math.max(0, Math.min(255, enhanced));
+                        d[i] = d[i + 1] = d[i + 2] = enhanced;
+                    }
+                    ctx.putImageData(imgData, 0, 0);
+                    resolve(canvas.toDataURL('image/png'));
+                };
+                img.onerror = () => resolve(dataUrl);
+                img.src = dataUrl;
+            });
+        }
+
+        // Smart Hebrew/English receipt parser — leaves fields blank if uncertain (never invents junk)
+        function parseReceiptOCRText(rawText) {
+            const lines = rawText
+                .split('\n')
+                .map(l => l.replace(/\s+/g, ' ').trim())
+                .filter(l => l.length >= 2);
+
+            const result = { storeName: '', price: '', purchaseDate: '', productName: '' };
+
+            // 1. Store Name (known Israeli chains or cleanest top line)
+            const knownStores = ['שקם אלקטריק', 'מחסני חשמל', 'KSP', 'אייבורי', 'IVORY', 'באג', 'BUG', 'iDigital', 'א.ל.מ', 'דינמיקה', 'איקאה', 'IKEA', 'רמי לוי', 'שופרסל', 'סופר-פארם', 'זארה', 'הום סנטר', 'ACE'];
+            const lowerAll = rawText.toLowerCase();
+            for (const store of knownStores) {
+                if (lowerAll.includes(store.toLowerCase())) {
+                    result.storeName = store;
+                    break;
+                }
+            }
+            if (!result.storeName) {
+                const candidate = lines.slice(0, 4).find(l =>
+                    /[א-תA-Za-z]{3,}/.test(l) &&
+                    !/(חשבונית|קבלה|עוסק|מורשה|ח\.פ|מספר|תאריך|טלפון)/.test(l)
+                );
+                if (candidate && candidate.length <= 36) result.storeName = candidate;
+            }
+
+            // 2. Date (DD/MM/YYYY or DD.MM.YY or YYYY-MM-DD)
+            const dateRegex = /\b(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})\b/;
+            for (const line of lines) {
+                const m = line.match(dateRegex);
+                if (m) {
+                    let day = parseInt(m[1], 10);
+                    let month = parseInt(m[2], 10);
+                    let year = parseInt(m[3], 10);
+                    if (year < 100) year += 2000;
+                    if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 2018 && year <= 2030) {
+                        result.purchaseDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+                        break;
+                    }
+                }
+            }
+
+            // 3. Total Price (prefer lines containing סה"כ / לתשלום / total / ₪)
+            const totalLines = lines.filter(l => /(סה.?כ|לתשלום|סכום|total|₪|nis)/i.test(l));
+            const searchPriceIn = totalLines.length > 0 ? totalLines : lines;
+            const foundAmounts = [];
+            for (const line of searchPriceIn) {
+                const matches = line.match(/\b\d{1,3}(?:,\d{3})*(?:\.\d{1,2})\b|\b\d{2,5}\b/g);
+                if (matches) {
+                    matches.forEach(numStr => {
+                        const val = parseFloat(numStr.replace(/,/g, ''));
+                        if (val >= 5 && val <= 50000 && !(val >= 2018 && val <= 2030 && Number.isInteger(val))) {
+                            foundAmounts.push(val);
+                        }
+                    });
+                }
+            }
+            if (foundAmounts.length > 0) {
+                result.price = String(Math.max(...foundAmounts));
+            }
+
+            return result;
+        }
+
+        async function processReceiptImageWithOCR(dataUrl) {
+            State.draftReceipt = {
+                imageData: dataUrl,
+                storeName: '',
+                productName: '',
+                category: 'other',
+                price: '',
+                purchaseDate: getTodayStr(),
+                warrantyMonths: 12,
+                hasWarranty: true,
+                expiryDate: addMonths(getTodayStr(), 12),
+                notes: '',
+                ocrStatus: 'מפענח טקסט מהקבלה (OCR)...',
+                ocrRawText: ''
+            };
+            State.userScreen = 'confirm-receipt';
+            render();
+
+            if (typeof Tesseract === 'undefined') {
+                State.draftReceipt.ocrStatus = 'זיהוי אוטומטי אינו זמין כרגע – הזן פרטים ידנית';
+                render();
+                return;
+            }
+
+            try {
+                const processedUrl = await preprocessImageForOCR(dataUrl);
+                const { data } = await Tesseract.recognize(processedUrl, 'heb+eng', {
+                    logger: () => {}
+                });
+                const rawText = (data && data.text ? data.text : '').trim();
+                State.draftReceipt.ocrRawText = rawText;
+
+                if (!rawText || rawText.length < 5) {
+                    State.draftReceipt.ocrStatus = 'לא זוהה טקסט ברור – נא להשלים את הפרטים ידנית';
+                } else {
+                    const parsed = parseReceiptOCRText(rawText);
+                    let foundCount = 0;
+                    if (parsed.storeName) { State.draftReceipt.storeName = parsed.storeName; foundCount++; }
+                    if (parsed.price) { State.draftReceipt.price = parsed.price; foundCount++; }
+                    if (parsed.purchaseDate) {
+                        State.draftReceipt.purchaseDate = parsed.purchaseDate;
+                        State.draftReceipt.expiryDate = addMonths(parsed.purchaseDate, State.draftReceipt.warrantyMonths);
+                        foundCount++;
+                    }
+                    State.draftReceipt.ocrStatus = foundCount > 0
+                        ? `זוהו ${foundCount} שדות מהקבלה – בדוק והשלם במידת הצורך`
+                        : 'הטקסט נסרק אך לא נמצאו שדות ודאיים – נא להשלים ידנית';
+                }
+            } catch (e) {
+                State.draftReceipt.ocrStatus = 'שגיאה בקריאת הטקסט – ניתן להזין את הפרטים ידנית';
+            }
+            render();
+        }
+
+        // --- Screen 5: Confirm Receipt Details ---
+        function renderConfirmReceiptScreen() {
+            const d = State.draftReceipt || {
+                imageData: null, storeName: '', productName: '', category: 'other',
+                price: '', purchaseDate: getTodayStr(), warrantyMonths: 12,
+                hasWarranty: true, expiryDate: addMonths(getTodayStr(), 12), notes: '', ocrStatus: '', ocrRawText: ''
+            };
+
+            return wrapInMobileShell(`
+                <div class="flex-1 flex flex-col w-full pb-8 fade-in">
+                    <header class="pt-4 pb-3 px-4 flex items-center justify-between sticky top-0 bg-[#EAF6FF]/95 backdrop-blur-md z-20">
+                        <button onclick="navigateUser('archive')" class="w-10 h-10 rounded-full bg-white shadow-card flex items-center justify-center text-slate-700">
+                            <i data-lucide="arrow-right" class="w-5 h-5"></i>
+                        </button>
+                        <h1 class="text-lg font-extrabold text-slate-900">אישור פרטים</h1>
+                        <div class="w-10"></div>
+                    </header>
+
+                    <div class="px-4 space-y-4">
+                        ${d.imageData ? `
+                            <div class="bg-white rounded-3xl p-3 shadow-card border border-white">
+                                <img src="${d.imageData}" alt="תצוגת קבלה" class="w-full max-h-48 object-contain rounded-2xl bg-slate-50">
+                            </div>
+                        ` : ''}
+
+                        ${d.ocrStatus ? `
+                            <div class="bg-white rounded-2xl px-3.5 py-2.5 text-xs font-medium text-slate-600 flex items-center gap-2 border border-blue-100">
+                                <i data-lucide="scan-text" class="w-4 h-4 text-brand shrink-0"></i>
+                                <span>${d.ocrStatus}</span>
+                            </div>
+                        ` : ''}
+
+                        <form onsubmit="saveConfirmedReceipt(event)" class="bg-white rounded-3xl p-4 sm:p-5 shadow-card border border-white space-y-3.5">
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1">שם בית העסק *</label>
+                                <input id="rc-store" type="text" required value="${d.storeName}" oninput="State.draftReceipt.storeName = this.value" placeholder="לדוגמה: שקם אלקטריק" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-brand">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1">שם המוצר *</label>
+                                <input id="rc-product" type="text" required value="${d.productName}" oninput="State.draftReceipt.productName = this.value" placeholder="לדוגמה: מקרר סמסונג" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-brand">
+                            </div>
+                            <div class="grid grid-cols-2 gap-3">
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">קטגוריה</label>
+                                    <select id="rc-cat" onchange="State.draftReceipt.category = this.value" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                        ${DEFAULT_CATEGORIES.map(c => `<option value="${c.id}" ${d.category === c.id ? 'selected' : ''}>${c.name}</option>`).join('')}
+                                    </select>
+                                </div>
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">מחיר (₪)</label>
+                                    <input id="rc-price" type="number" step="0.01" min="0" value="${d.price}" oninput="State.draftReceipt.price = this.value" placeholder="0" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-brand">
+                                </div>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1">תאריך רכישה *</label>
+                                <input id="rc-date" type="date" required value="${d.purchaseDate}" onchange="updateDraftExpiryFromPurchase(this.value)" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                            </div>
+
+                            <label class="flex items-center gap-2.5 pt-1 cursor-pointer">
+                                <input type="checkbox" ${d.hasWarranty ? 'checked' : ''} onchange="State.draftReceipt.hasWarranty = this.checked; render();" class="w-4 h-4 accent-brand">
+                                <span class="text-sm font-semibold text-slate-800">למוצר זה יש תעודת אחריות</span>
+                            </label>
+
+                            ${d.hasWarranty ? `
+                                <div class="grid grid-cols-2 gap-3 pt-1">
+                                    <div>
+                                        <label class="block text-xs font-bold text-slate-700 mb-1">תקופת אחריות (חודשים)</label>
+                                        <input id="rc-months" type="number" min="1" max="120" value="${d.warrantyMonths}" onchange="updateDraftExpiryFromMonths(this.value)" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                    </div>
+                                    <div>
+                                        <label class="block text-xs font-bold text-slate-700 mb-1">תאריך תפוגה</label>
+                                        <input id="rc-expiry" type="date" value="${d.expiryDate}" onchange="State.draftReceipt.expiryDate = this.value" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                    </div>
+                                </div>
+                            ` : ''}
+
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1">הערות אישיות</label>
+                                <textarea id="rc-notes" rows="2" oninput="State.draftReceipt.notes = this.value" placeholder="מספר סידורי, יבואן..." class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-brand">${d.notes || ''}</textarea>
+                            </div>
+
+                            <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-sm shadow-soft transition mt-2">
+                                שמור וסנכרן ליומן
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            `);
+        }
+
+        function updateDraftExpiryFromPurchase(newDate) {
+            State.draftReceipt.purchaseDate = newDate;
+            if (State.draftReceipt.hasWarranty && newDate) {
+                State.draftReceipt.expiryDate = addMonths(newDate, Number(State.draftReceipt.warrantyMonths) || 12);
+                const expEl = document.getElementById('rc-expiry');
+                if (expEl) expEl.value = State.draftReceipt.expiryDate;
+            }
+        }
+
+        function updateDraftExpiryFromMonths(months) {
+            const m = Number(months) || 12;
+            State.draftReceipt.warrantyMonths = m;
+            if (State.draftReceipt.purchaseDate) {
+                State.draftReceipt.expiryDate = addMonths(State.draftReceipt.purchaseDate, m);
+                const expEl = document.getElementById('rc-expiry');
+                if (expEl) expEl.value = State.draftReceipt.expiryDate;
+            }
+        }
+
+        function saveConfirmedReceipt(e) {
+            e.preventDefault();
+            const user = getCurrentUser();
+            if (!user) return;
+            const d = State.draftReceipt;
+            const isEdit = Boolean(State.editingItem);
+
+            const itemObj = {
+                id: isEdit ? State.editingItem.id : 'itm_' + Date.now(),
+                userId: user.id,
+                productName: d.productName.trim(),
+                storeName: d.storeName.trim(),
+                category: d.category,
+                price: Number(d.price) || 0,
+                purchaseDate: d.purchaseDate,
+                warrantyMonths: d.hasWarranty ? (Number(d.warrantyMonths) || 12) : 0,
+                expiryDate: d.hasWarranty ? d.expiryDate : null,
+                hasWarranty: Boolean(d.hasWarranty),
+                notes: d.notes || '',
+                receiptImage: d.imageData || generateMockReceiptSVG(d.storeName, d.productName, d.price || '0', d.purchaseDate),
+                calendarExported: Boolean(d.hasWarranty),
+                createdAt: isEdit ? State.editingItem.createdAt : getTodayStr()
+            };
+
+            if (isEdit) {
+                const idx = DB.data.items.findIndex(x => x.id === itemObj.id);
+                if (idx !== -1) DB.data.items[idx] = itemObj;
+                DB.logActivity(user.id, 'warranty_updated', 'משתמש עדכן אחריות', `${itemObj.productName} (${itemObj.storeName})`);
+            } else {
+                DB.data.items.unshift(itemObj);
+                DB.logActivity(user.id, 'receipt_added', 'משתמש הוסיף קבלה חדשה', `${itemObj.productName} (${itemObj.storeName})`);
+            }
+
+            if (itemObj.hasWarranty && itemObj.expiryDate) {
+                downloadICSFile({
+                    title: `סיום אחריות: ${itemObj.productName}`,
+                    description: `בית עסק: ${itemObj.storeName}\nתזכורת מ-ValiDate`,
+                    startDateStr: itemObj.expiryDate,
+                    reminderDays: 30,
+                    filename: `validate-warranty-${itemObj.id}.ics`
+                });
+                DB.logActivity(user.id, 'calendar_exported', 'משתמש יצר אירוע ליומן', `תזכורת אחריות: ${itemObj.productName}`);
+            }
+
+            DB.save();
+            State.editingItem = null;
+            State.archiveTab = 'warranties';
+            State.userScreen = 'archive';
+            showToast('הפריט נשמר בהצלחה בארכיון!');
+            render();
+        }
+
+        // --- Screen 6: Item Detail ---
+        function openItemDetail(itemId) {
+            State.selectedItemId = itemId;
+            State.userScreen = 'item-detail';
+            render();
+        }
+
+        function renderItemDetailScreen() {
+            const item = DB.data.items.find(i => i.id === State.selectedItemId);
+            if (!item) {
+                navigateUser('archive');
+                return '';
+            }
+            const status = getWarrantyStatus(item);
+
+            return wrapInMobileShell(`
+                <div class="flex-1 flex flex-col w-full pb-8 fade-in">
+                    <header class="pt-4 pb-3 px-4 flex items-center justify-between sticky top-0 bg-[#EAF6FF]/95 backdrop-blur-md z-20">
+                        <button onclick="navigateUser('archive')" class="w-10 h-10 rounded-full bg-white shadow-card flex items-center justify-center text-slate-700">
+                            <i data-lucide="arrow-right" class="w-5 h-5"></i>
+                        </button>
+                        <h1 class="text-base font-extrabold text-slate-900 truncate px-2">פרטי אחריות – ${item.productName}</h1>
+                        <div class="w-10"></div>
+                    </header>
+
+                    <div class="px-4 space-y-4">
+                        <div class="bg-white rounded-3xl p-3 shadow-card border border-white text-center">
+                            <img src="${item.receiptImage}" alt="קבלה" onclick="openImageZoomModal('${item.receiptImage}')" class="w-full max-h-56 object-contain rounded-2xl bg-slate-50 cursor-zoom-in">
+                            <a href="${item.receiptImage}" download="receipt-${item.id}.png" class="inline-flex items-center gap-1.5 text-xs font-bold text-brand mt-2.5">
+                                <i data-lucide="download" class="w-4 h-4"></i>
+                                הורדת תמונת קבלה
+                            </a>
+                        </div>
+
+                        <div class="bg-white rounded-3xl p-5 shadow-card border border-white space-y-3 text-sm">
+                            <div class="flex items-center justify-between">
+                                <span class="text-slate-500">סטטוס</span>
+                                <span class="text-xs font-bold px-2.5 py-1 rounded-full ${status.badgeClass}">${status.label}</span>
+                            </div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">בית עסק</span><span class="font-bold text-slate-900">${item.storeName}</span></div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">קטגוריה</span><span class="font-semibold text-slate-800">${getCategoryName(item.category, false)}</span></div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">מחיר רכישה</span><span class="font-bold text-slate-900">₪${Number(item.price || 0).toLocaleString()}</span></div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">תאריך רכישה</span><span class="font-semibold text-slate-800">${formatDateIL(item.purchaseDate)}</span></div>
+                            ${item.hasWarranty && item.expiryDate ? `
+                                <div class="flex items-center justify-between pt-2 border-t border-slate-100">
+                                    <span class="text-slate-500">תאריך סיום אחריות</span>
+                                    <span class="font-extrabold text-brand">${formatDateIL(item.expiryDate)}</span>
+                                </div>
+                                <div class="flex items-center justify-between">
+                                    <span class="text-slate-500">ימים שנותרו</span>
+                                    <span class="font-bold text-slate-900">${status.daysLeft >= 0 ? status.daysLeft : 'פג תוקף'}</span>
+                                </div>
+                            ` : ''}
+                            ${item.notes ? `<div class="pt-2 border-t border-slate-100"><span class="text-xs text-slate-400 block mb-1">הערות</span><p class="text-xs text-slate-700">${item.notes}</p></div>` : ''}
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-3">
+                            <button onclick="editExistingItem('${item.id}')" class="py-3.5 rounded-2xl bg-brand text-white font-bold text-sm shadow-soft">עריכה</button>
+                            <button onclick="confirmDeleteItem('${item.id}')" class="py-3.5 rounded-2xl bg-rose-50 text-rose-600 border border-rose-200 font-bold text-sm">מחיקה</button>
+                        </div>
+                    </div>
+                </div>
+            `);
+        }
+
+        function openImageZoomModal(src) {
+            openModal(`<div class="space-y-3"><img src="${src}" class="w-full rounded-2xl"><button onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-slate-100 font-bold text-sm">סגור</button></div>`);
+        }
+
+        function editExistingItem(itemId) {
+            const item = DB.data.items.find(i => i.id === itemId);
+            if (!item) return;
+            State.editingItem = item;
+            State.draftReceipt = {
+                imageData: item.receiptImage,
+                storeName: item.storeName,
+                productName: item.productName,
+                category: item.category,
+                price: item.price,
+                purchaseDate: item.purchaseDate,
+                warrantyMonths: item.warrantyMonths || 12,
+                hasWarranty: item.hasWarranty,
+                expiryDate: item.expiryDate || addMonths(item.purchaseDate, 12),
+                notes: item.notes || '',
+                ocrStatus: 'מצב עריכה',
+                ocrRawText: ''
+            };
+            State.userScreen = 'confirm-receipt';
+            render();
+        }
+
+        function confirmDeleteItem(itemId) {
+            openModal(`
+                <div class="text-center space-y-4">
+                    <h3 class="text-lg font-bold text-slate-900">מחיקת פריט</h3>
+                    <p class="text-sm text-slate-600">האם למחוק את הפריט מהארכיון? אם נוצר אירוע ביומן, יש למחוק אותו ידנית.</p>
+                    <div class="grid grid-cols-2 gap-3">
+                        <button onclick="closeModal()" class="py-3 rounded-2xl bg-slate-100 font-bold text-sm">ביטול</button>
+                        <button onclick="executeDeleteItem('${itemId}')" class="py-3 rounded-2xl bg-rose-600 text-white font-bold text-sm">מחק</button>
+                    </div>
+                </div>
+            `);
+        }
+
+        function executeDeleteItem(itemId) {
+            const user = getCurrentUser();
+            const item = DB.data.items.find(i => i.id === itemId);
+            DB.data.items = DB.data.items.filter(i => i.id !== itemId);
+            if (user && item) DB.logActivity(user.id, 'item_deleted', 'משתמש מחק פריט', item.productName);
+            DB.save();
+            closeModal();
+            showToast('הפריט נמחק מהארכיון', 'info');
+            navigateUser('archive');
+        }
+
+        // --- Screen 7: Add / Edit Subscription ---
+        function openAddSubscription(subToEdit = null) {
+            State.editingSub = subToEdit;
+            State.userScreen = 'add-sub';
+            render();
+        }
+
+        function renderAddSubscriptionScreen() {
+            const s = State.editingSub || {
+                serviceName: '', amount: '', nextBillingDate: addDays(getTodayStr(), 30),
+                billingCycle: 'monthly', customDays: 30, category: 'streaming', reminderDays: 7, notes: ''
+            };
+            return wrapInMobileShell(`
+                <div class="flex-1 flex flex-col w-full pb-8 fade-in">
+                    <header class="pt-4 pb-3 px-4 flex items-center justify-between sticky top-0 bg-[#EAF6FF]/95 backdrop-blur-md z-20">
+                        <button onclick="navigateUser('archive')" class="w-10 h-10 rounded-full bg-white shadow-card flex items-center justify-center text-slate-700">
+                            <i data-lucide="arrow-right" class="w-5 h-5"></i>
+                        </button>
+                        <h1 class="text-lg font-extrabold text-slate-900">${State.editingSub ? 'עריכת מנוי' : 'הוספת מנוי'}</h1>
+                        <div class="w-10"></div>
+                    </header>
+
+                    <div class="px-4">
+                        <form onsubmit="saveSubscriptionForm(event)" class="bg-white rounded-3xl p-5 shadow-card border border-white space-y-3.5">
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1">שם השירות *</label>
+                                <input id="sub-name" type="text" required value="${s.serviceName}" placeholder="Netflix, Spotify..." class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                            </div>
+                            <div class="grid grid-cols-2 gap-3">
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">סכום חיוב (₪) *</label>
+                                    <input id="sub-amount" type="number" step="0.01" min="0" required value="${s.amount}" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                </div>
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">תדירות חיוב</label>
+                                    <select id="sub-cycle" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                        <option value="weekly" ${s.billingCycle === 'weekly' ? 'selected' : ''}>שבועי</option>
+                                        <option value="monthly" ${s.billingCycle === 'monthly' ? 'selected' : ''}>חודשי</option>
+                                        <option value="yearly" ${s.billingCycle === 'yearly' ? 'selected' : ''}>שנתי</option>
+                                        <option value="custom" ${s.billingCycle === 'custom' ? 'selected' : ''}>מותאם אישית</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1">תאריך חיוב הבא *</label>
+                                <input id="sub-date" type="date" required value="${s.nextBillingDate}" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                            </div>
+                            <div class="grid grid-cols-2 gap-3">
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">קטגוריה</label>
+                                    <select id="sub-cat" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                        ${SUB_CATEGORIES.map(c => `<option value="${c.id}" ${s.category === c.id ? 'selected' : ''}>${c.name}</option>`).join('')}
+                                    </select>
+                                </div>
+                                <div>
+                                    <label class="block text-xs font-bold text-slate-700 mb-1">תזכורת מראש</label>
+                                    <select id="sub-rem" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                                        <option value="1" ${Number(s.reminderDays) === 1 ? 'selected' : ''}>יום לפני</option>
+                                        <option value="3" ${Number(s.reminderDays) === 3 ? 'selected' : ''}>3 ימים לפני</option>
+                                        <option value="7" ${Number(s.reminderDays) === 7 ? 'selected' : ''}>7 ימים לפני</option>
+                                        <option value="14" ${Number(s.reminderDays) === 14 ? 'selected' : ''}>14 ימים לפני</option>
+                                        <option value="30" ${Number(s.reminderDays) === 30 ? 'selected' : ''}>30 ימים לפני</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div>
+                                <label class="block text-xs font-bold text-slate-700 mb-1">הערות</label>
+                                <textarea id="sub-notes" rows="2" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">${s.notes || ''}</textarea>
+                            </div>
+                            <button type="submit" class="w-full py-3.5 rounded-2xl bg-brand hover:bg-brand-dark text-white font-bold text-sm shadow-soft mt-2">
+                                שמור וסנכרן ליומן
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            `);
+        }
+
+        function saveSubscriptionForm(e) {
+            e.preventDefault();
+            const user = getCurrentUser();
+            if (!user) return;
+            const isEdit = Boolean(State.editingSub);
+
+            const subObj = {
+                id: isEdit ? State.editingSub.id : 'sub_' + Date.now(),
+                userId: user.id,
+                serviceName: document.getElementById('sub-name').value.trim(),
+                amount: Number(document.getElementById('sub-amount').value) || 0,
+                billingCycle: document.getElementById('sub-cycle').value,
+                customDays: 30,
+                nextBillingDate: document.getElementById('sub-date').value,
+                category: document.getElementById('sub-cat').value,
+                reminderDays: Number(document.getElementById('sub-rem').value) || 7,
+                notes: document.getElementById('sub-notes').value.trim(),
+                calendarExported: true,
+                createdAt: isEdit ? State.editingSub.createdAt : getTodayStr()
+            };
+
+            if (isEdit) {
+                const idx = DB.data.subscriptions.findIndex(x => x.id === subObj.id);
+                if (idx !== -1) DB.data.subscriptions[idx] = subObj;
+            } else {
+                DB.data.subscriptions.unshift(subObj);
+                DB.logActivity(user.id, 'subscription_added', 'משתמש הוסיף מנוי חדש', `${subObj.serviceName} (₪${subObj.amount})`);
+            }
+
+            downloadICSFile({
+                title: `חידוש מנוי: ${subObj.serviceName}`,
+                description: `סכום: ₪${subObj.amount}\nתדירות: ${getCycleLabel(subObj)}`,
+                startDateStr: subObj.nextBillingDate,
+                reminderDays: subObj.reminderDays,
+                recurrence: subObj.billingCycle === 'custom' ? null : subObj.billingCycle,
+                filename: `validate-sub-${subObj.id}.ics`
+            });
+            DB.logActivity(user.id, 'calendar_exported', 'משתמש יצר אירוע ליומן', `תזכורת מנוי: ${subObj.serviceName}`);
+            DB.save();
+
+            State.editingSub = null;
+            State.archiveTab = 'subscriptions';
+            State.userScreen = 'archive';
+            showToast('המנוי נשמר בהצלחה!');
+            render();
+        }
+
+        // --- Screen 8: Subscription Detail ---
+        function openSubDetail(subId) {
+            State.selectedSubId = subId;
+            State.userScreen = 'sub-detail';
+            render();
+        }
+
+        function renderSubDetailScreen() {
+            const sub = DB.data.subscriptions.find(s => s.id === State.selectedSubId);
+            if (!sub) {
+                navigateUser('archive');
+                return '';
+            }
+            const status = getSubscriptionStatus(sub);
+            const monthly = getMonthlyNormalizedAmount(sub);
+
+            return wrapInMobileShell(`
+                <div class="flex-1 flex flex-col w-full pb-8 fade-in">
+                    <header class="pt-4 pb-3 px-4 flex items-center justify-between sticky top-0 bg-[#EAF6FF]/95 backdrop-blur-md z-20">
+                        <button onclick="navigateUser('archive')" class="w-10 h-10 rounded-full bg-white shadow-card flex items-center justify-center text-slate-700">
+                            <i data-lucide="arrow-right" class="w-5 h-5"></i>
+                        </button>
+                        <h1 class="text-base font-extrabold text-slate-900 truncate px-2">פרטי מנוי – ${sub.serviceName}</h1>
+                        <div class="w-10"></div>
+                    </header>
+
+                    <div class="px-4 space-y-4">
+                        <div class="bg-white rounded-3xl p-5 shadow-card border border-white space-y-3 text-sm">
+                            <div class="flex items-center justify-between">
+                                <span class="text-slate-500">סכום חיוב</span>
+                                <span class="text-xl font-extrabold text-brand">₪${Number(sub.amount).toLocaleString()}</span>
+                            </div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">תדירות</span><span class="font-semibold">${getCycleLabel(sub)}</span></div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">תאריך החיוב הבא</span><span class="font-bold">${formatDateIL(sub.nextBillingDate)}</span></div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">ימים עד החיוב</span><span class="font-bold">${status.daysLeft}</span></div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">עלות חודשית ממוצעת</span><span class="font-semibold">₪${monthly.toFixed(1)}</span></div>
+                            <div class="flex items-center justify-between"><span class="text-slate-500">עלות שנתית משוערת</span><span class="font-semibold">₪${(monthly * 12).toFixed(0)}</span></div>
+                            ${sub.notes ? `<div class="pt-2 border-t border-slate-100"><span class="text-xs text-slate-400 block mb-1">הערות</span><p class="text-xs text-slate-700">${sub.notes}</p></div>` : ''}
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-3">
+                            <button onclick="openAddSubscription(DB.data.subscriptions.find(x => x.id === '${sub.id}'))" class="py-3.5 rounded-2xl bg-brand text-white font-bold text-sm shadow-soft">עריכה</button>
+                            <button onclick="confirmDeleteSub('${sub.id}')" class="py-3.5 rounded-2xl bg-rose-50 text-rose-600 border border-rose-200 font-bold text-sm">מחיקה</button>
+                        </div>
+                    </div>
+                </div>
+            `);
+        }
+
+        function confirmDeleteSub(subId) {
+            openModal(`
+                <div class="text-center space-y-4">
+                    <h3 class="text-lg font-bold text-slate-900">מחיקת מנוי</h3>
+                    <p class="text-sm text-slate-600">האם למחוק את המנוי? יש להסיר את האירוע החוזר מהיומן באופן ידני.</p>
+                    <div class="grid grid-cols-2 gap-3">
+                        <button onclick="closeModal()" class="py-3 rounded-2xl bg-slate-100 font-bold text-sm">ביטול</button>
+                        <button onclick="executeDeleteSub('${subId}')" class="py-3 rounded-2xl bg-rose-600 text-white font-bold text-sm">מחק</button>
+                    </div>
+                </div>
+            `);
+        }
+
+        function executeDeleteSub(subId) {
+            const user = getCurrentUser();
+            const sub = DB.data.subscriptions.find(s => s.id === subId);
+            DB.data.subscriptions = DB.data.subscriptions.filter(s => s.id !== subId);
+            if (user && sub) DB.logActivity(user.id, 'item_deleted', 'משתמש מחק פריט', sub.serviceName);
+            DB.save();
+            closeModal();
+            showToast('המנוי נמחק', 'info');
+            navigateUser('archive');
+        }
+
+        // --- Screen 9: User Settings & Profile ---
+        function renderUserSettingsScreen() {
+            const user = getCurrentUser();
+            const uItems = DB.data.items.filter(i => i.userId === user.id);
+            const activeW = uItems.filter(i => i.hasWarranty && ['active', 'expiring'].includes(getWarrantyStatus(i).code)).length;
+            const uSubs = DB.data.subscriptions.filter(s => s.userId === user.id);
+
+            return wrapInMobileShell(`
+                <div class="flex-1 flex flex-col w-full pb-8 fade-in">
+                    <header class="pt-4 pb-3 px-4 flex items-center justify-between sticky top-0 bg-[#EAF6FF]/95 backdrop-blur-md z-20">
+                        <button onclick="navigateUser('archive')" class="w-10 h-10 rounded-full bg-white shadow-card flex items-center justify-center text-slate-700">
+                            <i data-lucide="arrow-right" class="w-5 h-5"></i>
+                        </button>
+                        <h1 class="text-lg font-extrabold text-slate-900">הגדרות ופרופיל</h1>
+                        <div class="w-10"></div>
+                    </header>
+
+                    <div class="px-4 space-y-4">
+                        <div class="bg-white rounded-3xl p-5 shadow-card border border-white text-sm space-y-2">
+                            <div class="font-extrabold text-lg text-slate-900">${user.fullName}</div>
+                            <div class="text-xs text-slate-500">${user.email}</div>
+                            <div class="text-xs text-slate-400">הצטרפות: ${formatDateIL(user.createdAt)}</div>
+                        </div>
+
+                        <div class="grid grid-cols-3 gap-2.5 text-center">
+                            <div class="bg-white rounded-2xl p-3 shadow-card"><div class="text-lg font-extrabold text-brand">${uItems.length}</div><div class="text-[11px] text-slate-500">קבלות</div></div>
+                            <div class="bg-white rounded-2xl p-3 shadow-card"><div class="text-lg font-extrabold text-emerald-600">${activeW}</div><div class="text-[11px] text-slate-500">אחריות פעילה</div></div>
+                            <div class="bg-white rounded-2xl p-3 shadow-card"><div class="text-lg font-extrabold text-purple-600">${uSubs.length}</div><div class="text-[11px] text-slate-500">מנויים</div></div>
+                        </div>
+
+                        <div class="bg-white rounded-3xl p-4 shadow-card border border-white space-y-2.5">
+                            <button onclick="exportCurrentUserPersonalData()" class="w-full py-3 rounded-2xl bg-brand-light text-brand font-bold text-sm flex items-center justify-center gap-2">
+                                <i data-lucide="download" class="w-4 h-4"></i>
+                                ייצוא המידע האישי (CSV)
+                            </button>
+                            <button onclick="setCurrentUser(null)" class="w-full py-3 rounded-2xl bg-slate-100 text-slate-800 font-bold text-sm">התנתקות</button>
+                        </div>
+                    </div>
+                </div>
+            `);
+        }
+
+        function exportCurrentUserPersonalData() {
+            const user = getCurrentUser();
+            const uItems = DB.data.items.filter(i => i.userId === user.id);
+            exportToCSV('my-validate-archive.csv',
+                ['מוצר', 'חנות', 'מחיר', 'תאריך רכישה', 'תאריך תפוגה'],
+                uItems.map(i => [i.productName, i.storeName, i.price, formatDateIL(i.purchaseDate), formatDateIL(i.expiryDate)])
+            );
+        }
+
+        /**
+         * ============================================================================
+         * 7. PART 2: ADMIN DASHBOARD HELPERS & LAYOUT
+         * ============================================================================
+         */
+        function getAdminDateCutoff() {
+            const today = getTodayStr();
+            if (State.adminDateRange === 'all') return { start: '2000-01-01', end: today };
+            if (State.adminDateRange === 'custom') return { start: State.adminCustomStart || '2000-01-01', end: State.adminCustomEnd || today };
+            const days = parseInt(State.adminDateRange, 10) || 90;
+            return { start: addDays(today, -(days - 1)), end: today };
+        }
+
+        function computeAdminMetrics() {
+            const today = getTodayStr();
+            const regularUsers = DB.data.users.filter(u => u.role === 'user');
+            const totalUsers = regularUsers.length;
+            const activeToday = regularUsers.filter(u => u.lastActiveAt === today).length;
+            const active7d = regularUsers.filter(u => daysBetween(u.lastActiveAt, today) <= 7).length;
+            const active30d = regularUsers.filter(u => daysBetween(u.lastActiveAt, today) <= 30).length;
+            const totalReceipts = DB.data.items.length;
+            const warranties = DB.data.items.filter(i => i.hasWarranty);
+            const activeWarranties = warranties.filter(w => ['active', 'expiring'].includes(getWarrantyStatus(w).code)).length;
+            const expiredWarranties = warranties.filter(w => getWarrantyStatus(w).code === 'expired').length;
+            const totalSubscriptions = DB.data.subscriptions.length;
+            const calendarEventsCreated = DB.data.activityLogs.filter(l => l.type === 'calendar_exported').length;
+            return { totalUsers, activeToday, active7d, active30d, totalReceipts, activeWarranties, expiredWarranties, totalSubscriptions, calendarEventsCreated };
+        }
+
+        function renderAdminOverviewScreen() {
+            const m = computeAdminMetrics();
+            setTimeout(initOverviewCharts, 30);
+            return `
+                <div class="space-y-6 fade-in">
+                    <div class="flex flex-wrap items-center justify-between gap-4">
+                        <div>
+                            <h1 class="text-2xl font-extrabold text-slate-900">סקירה כללית</h1>
+                            <p class="text-sm text-slate-500">מדדי מפתח וביצועי מערכת ValiDate בזמן אמת</p>
+                        </div>
+                        <button onclick="exportGrowthCSV()" class="px-4 py-2.5 rounded-2xl bg-brand text-white text-xs font-bold shadow-soft flex items-center gap-2">
+                            <i data-lucide="download" class="w-4 h-4"></i>
+                            ייצוא דוח (CSV)
+                        </button>
+                    </div>
+                    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div class="bg-white p-4 rounded-3xl shadow-card border border-slate-100"><div class="text-xs text-slate-500">משתמשים רשומים</div><div class="text-2xl font-extrabold text-slate-900 mt-1">${m.totalUsers}</div></div>
+                        <div class="bg-white p-4 rounded-3xl shadow-card border border-slate-100"><div class="text-xs text-slate-500">פעילים ב-7 ימים</div><div class="text-2xl font-extrabold text-brand mt-1">${m.active7d}</div></div>
+                        <div class="bg-white p-4 rounded-3xl shadow-card border border-slate-100"><div class="text-xs text-slate-500">קבלות במערכת</div><div class="text-2xl font-extrabold text-emerald-600 mt-1">${m.totalReceipts}</div></div>
+                        <div class="bg-white p-4 rounded-3xl shadow-card border border-slate-100"><div class="text-xs text-slate-500">מנויים מנוהלים</div><div class="text-2xl font-extrabold text-purple-600 mt-1">${m.totalSubscriptions}</div></div>
+                    </div>
+                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                        <div class="bg-white p-5 rounded-3xl shadow-card border border-slate-100"><h3 class="text-base font-bold text-slate-900 mb-3">צמיחת משתמשים</h3><div class="h-64"><canvas id="chart-overview-growth"></canvas></div></div>
+                        <div class="bg-white p-5 rounded-3xl shadow-card border border-slate-100"><h3 class="text-base font-bold text-slate-900 mb-3">קבלות ומנויים שנוספו</h3><div class="h-64"><canvas id="chart-overview-items"></canvas></div></div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderAdminLayout() {
+            const navItems = [
+                { id: 'overview', label: 'סקירה כללית', icon: 'layout-dashboard' },
+                { id: 'users', label: 'ניהול משתמשים', icon: 'users' },
+                { id: 'warranties-stats', label: 'קבלות ואחריות', icon: 'shield-check' },
+                { id: 'subs-stats', label: 'מנויים', icon: 'repeat' },
+                { id: 'analytics', label: 'אנליטיקה', icon: 'bar-chart-3' },
+                { id: 'activity', label: 'פעילות אחרונה', icon: 'activity' },
+                { id: 'admin-settings', label: 'הגדרות', icon: 'settings' }
+            ];
+
+            let content = '';
+            if (State.adminScreen === 'overview') content = renderAdminOverviewScreen();
+            else if (State.adminScreen === 'users') content = renderAdminUsersScreen();
+            else if (State.adminScreen === 'user-profile') content = renderAdminUserProfileScreen();
+            else if (State.adminScreen === 'warranties-stats') content = renderAdminWarrantiesScreen();
+            else if (State.adminScreen === 'subs-stats') content = renderAdminSubsScreen();
+            else if (State.adminScreen === 'analytics') content = renderAdminAnalyticsScreen();
+            else if (State.adminScreen === 'activity') content = renderAdminActivityScreen();
+            else if (State.adminScreen === 'admin-settings') content = renderAdminSettingsScreen();
+
+            return `
+                <div class="min-h-[100dvh] flex bg-[#F4F8FC] text-slate-900">
+                    <aside class="hidden lg:flex w-64 bg-white border-l border-slate-200/80 flex-col p-4 sticky top-0 h-[100dvh]">
+                        <div class="mb-6 flex justify-center">${getBrandLogoSVG('sm', true)}</div>
+                        <nav class="space-y-1 flex-1">
+                            ${navItems.map(n => `
+                                <button onclick="State.adminScreen = '${n.id}'; render();" class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-sm font-semibold transition ${State.adminScreen === n.id ? 'bg-brand text-white shadow-soft' : 'text-slate-600 hover:bg-slate-100'}">
+                                    <i data-lucide="${n.icon}" class="w-4 h-4"></i>
+                                    <span>${n.label}</span>
+                                </button>
+                            `).join('')}
+                        </nav>
+                        <button onclick="setCurrentUser(null)" class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-2xl text-sm font-semibold text-rose-600 hover:bg-rose-50 transition">
+                            <i data-lucide="log-out" class="w-4 h-4"></i>
+                            <span>התנתקות</span>
+                        </button>
+                    </aside>
+                    <main class="flex-1 p-4 sm:p-6 lg:p-8 overflow-x-hidden">${content}</main>
+                </div>
+            `;
+        }
+
         function initOverviewCharts() {
             destroyActiveCharts();
             const ctx1 = document.getElementById('chart-overview-growth');
